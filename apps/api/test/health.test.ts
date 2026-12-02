@@ -1,0 +1,370 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { unzipSync, strFromU8 } from "fflate";
+import { buildServer } from "../src/index.js";
+import { Database } from "../src/database.js";
+import { crawlAssetPath, crawlPageKey, crawlSourcePath } from "../src/crawl-archive.js";
+import { extractResourceReferences } from "../src/crawler.js";
+
+function createTestServer() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "extractor-"));
+  const database = new Database(path.join(directory, "test.db"));
+  return { server: buildServer(database), database, directory };
+}
+
+test("health endpoint reports a connected database", async () => {
+  const { server, directory } = createTestServer();
+  const response = await server.inject({ method: "GET", url: "/api/health" });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.json().status, "ok");
+  await server.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("creates and lists a project", async () => {
+  const { server, directory } = createTestServer();
+  const created = await server.inject({
+    method: "POST",
+    url: "/api/projects",
+    payload: { name: "Example", targetUrl: "https://example.com" }
+  });
+  assert.equal(created.statusCode, 201);
+  const project = created.json().project;
+
+  const listed = await server.inject({ method: "GET", url: "/api/projects" });
+  assert.equal(listed.statusCode, 200);
+  assert.equal(listed.json().projects[0].id, project.id);
+
+  await server.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("rejects invalid protocols", async () => {
+  const { server, directory } = createTestServer();
+  const response = await server.inject({
+    method: "POST",
+    url: "/api/projects",
+    payload: { name: "Invalid", targetUrl: "file:///tmp/private" }
+  });
+  assert.equal(response.statusCode, 400);
+  assert.equal(response.json().error.code, "INVALID_PROTOCOL");
+  await server.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("blocks private-network crawl targets", async () => {
+  const { server, directory } = createTestServer();
+  const created = await server.inject({
+    method: "POST",
+    url: "/api/projects",
+    payload: { name: "Private", targetUrl: "http://127.0.0.1:3000" }
+  });
+  const project = created.json().project;
+  const response = await server.inject({
+    method: "POST",
+    url: `/api/projects/${project.id}/crawl`
+  });
+  assert.equal(response.statusCode, 400);
+  assert.equal(response.json().error.code, "PRIVATE_NETWORK_BLOCKED");
+  await server.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("analyzer produces evidence-backed report", async () => {
+  const { analyzeCrawl } = await import("../src/intelligence.js");
+  const report = analyzeCrawl("run-test", [{
+    id: "page-test",
+    runId: "run-test",
+    url: "https://example.com/",
+    title: "Example",
+    statusCode: 200,
+    depth: 0,
+    htmlBytes: 120,
+    screenshotPath: null,
+    domSnapshotPath: null,
+    crawledAt: "2026-12-01T00:00:00.000Z",
+    stylesheetUrls: [],
+    scriptUrls: ["https://example.com/react.min.js"],
+    assetUrls: [],
+    extractedCss: ["body { color: #fff; font-family: Arial, sans-serif; font-size: 16px; display: flex; }"],
+    downloadedAssets: 0
+  }]);
+  assert.equal(report.runId, "run-test");
+  assert.equal(report.frameworkDetections[0]?.name, "React");
+  assert.equal(report.designTokens.colors.includes("#fff"), true);
+  assert.equal(report.layoutSummary.flexContainers, 1);
+  assert.equal(report.evidence.some((item) => item.category === "page"), true);
+});
+
+test("reconstruction run starts pending", async () => {
+  const { createReconstructionRun } = await import("../src/reconstruction.js");
+  const reconstruction = createReconstructionRun("run-test");
+  assert.equal(reconstruction.runId, "run-test");
+  assert.equal(reconstruction.status, "pending");
+  assert.equal(reconstruction.framework, "react-vite");
+  assert.equal(reconstruction.outputPath, null);
+});
+
+test("studio rejects traversal and missing reconstruction", async () => {
+  const { server, directory } = createTestServer();
+  const response = await server.inject({
+    method: "GET",
+    url: "/api/reconstructions/missing/file?path=..%2Fprivate.txt"
+  });
+  assert.equal(response.statusCode, 404);
+  await server.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("completed crawl archives include page snapshots, screenshots, assets, and a manifest", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "extractor-archive-"));
+  const artifactsPath = path.join(directory, "artifacts");
+  fs.mkdirSync(artifactsPath, { recursive: true });
+  const database = new Database(path.join(directory, "test.db"));
+  const project = database.createProject({ name: "Archive fixture", targetUrl: "https://example.com/" });
+  const run = database.createCrawlRun(project.id, 1, 0);
+  const htmlPath = path.join(artifactsPath, `${run.id}-1.html`);
+  const screenshotPath = path.join(artifactsPath, `${run.id}-1.png`);
+  const assetUrl = "https://example.com/styles/site.css";
+  const scriptUrl = "https://example.com/scripts/intro.js";
+  const moduleUrl = "https://example.com/scripts/chunks/loader.js";
+  const imageUrl = "https://example.com/images/hero.png";
+  const mediaUrl = "https://media.example.net/audio/theme.mp3";
+  const playlistUrl = "https://media.example.net/video/master.m3u8";
+  const segmentUrl = "https://media.example.net/video/segment-001.ts";
+  const pageKey = crawlPageKey("https://example.com/");
+  const assetPath = crawlAssetPath(artifactsPath, run.id, pageKey, assetUrl);
+  const scriptPath = crawlAssetPath(artifactsPath, run.id, pageKey, scriptUrl);
+  const modulePath = crawlAssetPath(artifactsPath, run.id, pageKey, moduleUrl);
+  const imagePath = crawlAssetPath(artifactsPath, run.id, pageKey, imageUrl);
+  const mediaPath = crawlAssetPath(artifactsPath, run.id, pageKey, mediaUrl);
+  const playlistPath = crawlAssetPath(artifactsPath, run.id, pageKey, playlistUrl);
+  const segmentPath = crawlAssetPath(artifactsPath, run.id, pageKey, segmentUrl);
+  fs.mkdirSync(path.dirname(assetPath), { recursive: true });
+  const settledHtml = '<!doctype html><title>Settled DOM</title><link rel="stylesheet" href="https://example.com/styles/site.css"><script src="/scripts/intro.js"></script><script>window.heroPath="/images/hero.png"</script><a href="/about/">About</a><a href="/about">About alias</a><img src=/images/hero.png><audio src="https://media.example.net/audio/theme.mp3"></audio><video src="https://media.example.net/video/master.m3u8"></video>';
+  fs.writeFileSync(htmlPath, settledHtml);
+  fs.writeFileSync(crawlSourcePath(artifactsPath, run.id, pageKey), settledHtml.replace("Settled DOM", "Original HTML source"));
+  fs.writeFileSync(screenshotPath, Buffer.from([1, 2, 3]));
+  fs.writeFileSync(assetPath, 'body { background-image: url(../images/hero.png); image-set: image-set("/images/hero.png" 1x); color: red }');
+  fs.writeFileSync(scriptPath, 'import "/scripts/chunks/loader.js"; const textureUrl = "/images/hero.png"; window.introAnimationStarted = true;');
+  fs.writeFileSync(modulePath, "window.loaderModuleLoaded = true;");
+  fs.writeFileSync(imagePath, "image fixture");
+  fs.writeFileSync(mediaPath, "audio fixture");
+  fs.writeFileSync(playlistPath, "#EXTM3U\n#EXTINF:4,\nsegment-001.ts\n");
+  fs.writeFileSync(segmentPath, "video fixture");
+  database.addCrawledPage({
+    runId: run.id,
+    url: "https://example.com/",
+    title: "Fixture",
+    statusCode: 200,
+    depth: 0,
+    htmlBytes: 36,
+    screenshotPath,
+    domSnapshotPath: htmlPath,
+    stylesheetUrls: [assetUrl],
+    scriptUrls: [],
+    assetUrls: [assetUrl, scriptUrl, moduleUrl, imageUrl, mediaUrl, playlistUrl, segmentUrl],
+    extractedCss: [],
+    downloadedAssets: 7,
+    crawledAt: "2026-12-02T00:00:00.000Z"
+  });
+  const aboutPath = path.join(artifactsPath, `${run.id}-about.html`);
+  fs.writeFileSync(aboutPath, "<!doctype html><title>About</title>");
+  database.addCrawledPage({
+    runId: run.id,
+    url: "https://example.com/about/",
+    title: "About",
+    statusCode: 200,
+    depth: 1,
+    htmlBytes: 34,
+    screenshotPath: null,
+    domSnapshotPath: aboutPath,
+    stylesheetUrls: [],
+    scriptUrls: [],
+    assetUrls: [],
+    extractedCss: [],
+    downloadedAssets: 0,
+    crawledAt: "2026-12-02T00:00:01.000Z"
+  });
+  const server = buildServer(database, artifactsPath);
+  const inProgress = await server.inject({ method: "GET", url: `/api/crawl-runs/${run.id}/archive.zip` });
+  assert.equal(inProgress.statusCode, 409);
+
+  database.updateCrawlRun(run.id, { status: "completed", completedAt: new Date().toISOString(), pagesCrawled: 2 });
+  const response = await server.inject({ method: "GET", url: `/api/crawl-runs/${run.id}/archive.zip` });
+  assert.equal(response.statusCode, 200);
+  assert.match(response.headers["content-type"] ?? "", /application\/zip/);
+  assert.match(response.headers["content-disposition"] ?? "", /attachment/);
+  const contents = unzipSync(new Uint8Array(response.rawPayload));
+  const rootPage = strFromU8(contents["site/index.html"]!);
+  assert.match(rootPage, /Settled DOM/);
+  assert.doesNotMatch(rootPage, /Original HTML source/);
+  assert.match(rootPage, /href="\.\.\/assets\/example\.com\/styles\/site\.css"/);
+  assert.match(rootPage, /src="\.\.\/assets\/example\.com\/scripts\/intro\.js"/);
+  assert.match(rootPage, /href="\.\/about\/index\.html"/);
+  assert.match(rootPage, /src="\.\.\/assets\/example\.com\/images\/hero\.png"/);
+  assert.match(rootPage, /window\.heroPath="\/assets\/example\.com\/images\/hero\.png"/);
+  assert.match(rootPage, /src="\.\.\/assets\/media\.example\.net\/audio\/theme\.mp3"/);
+  assert.match(strFromU8(contents["site/about/index.html"]!), /<title>About<\/title>/);
+  assert.match(strFromU8(contents["index.html"]!), /site\/about\/index\.html/);
+  assert.equal(strFromU8(contents["assets/example.com/styles/site.css"]!), 'body { background-image: url("../images/hero.png"); image-set: image-set("/assets/example.com/images/hero.png" 1x); color: red }');
+  assert.equal(strFromU8(contents["assets/example.com/scripts/intro.js"]!), 'import "./chunks/loader.js"; const textureUrl = "/assets/example.com/images/hero.png"; window.introAnimationStarted = true;');
+  assert.equal(strFromU8(contents["assets/example.com/scripts/chunks/loader.js"]!), "window.loaderModuleLoaded = true;");
+  assert.deepEqual(Array.from(contents["screenshots/page-001.png"]!), [1, 2, 3]);
+  assert.equal(strFromU8(contents["README.txt"]!).includes("authorized to archive"), true);
+  const manifest = JSON.parse(strFromU8(contents["manifest.json"]!)) as {
+    format: string;
+    pages: Array<{ resources: Array<{ path: string | null }> }>;
+  };
+  assert.equal(manifest.format, "scrawler-crawl-archive-v1");
+  const archivedImage = manifest.pages[0]?.resources.find((resource) => resource.path?.endsWith("hero.png"))?.path;
+  assert.equal(archivedImage, "assets/example.com/images/hero.png");
+  assert.equal(strFromU8(contents[archivedImage!]!), "image fixture");
+  const archivedMedia = manifest.pages[0]?.resources.find((resource) => resource.path?.endsWith("theme.mp3"))?.path;
+  assert.equal(archivedMedia, "assets/media.example.net/audio/theme.mp3");
+  assert.equal(strFromU8(contents[archivedMedia!]!), "audio fixture");
+  assert.equal(strFromU8(contents["assets/media.example.net/video/master.m3u8"]!), "#EXTM3U\n#EXTINF:4,\n./segment-001.ts\n");
+  assert.equal(strFromU8(contents["assets/media.example.net/video/segment-001.ts"]!), "video fixture");
+
+  await server.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("resource discovery follows CSS, JavaScript modules, and streaming playlists", () => {
+  const css = extractResourceReferences(
+    '@import "./theme.css"; .hero { background: url(../img/hero.webp) }',
+    "text/css",
+    "https://example.com/css/main.css"
+  ).sort();
+  assert.deepEqual(css, [
+    "https://example.com/css/theme.css",
+    "https://example.com/img/hero.webp"
+  ]);
+  const modules = extractResourceReferences(
+    'import "./intro.js"; export { default } from "./components/loader.js"; import("./lazy.js");',
+    "text/javascript",
+    "https://example.com/assets/app.js"
+  ).sort();
+  assert.deepEqual(modules, [
+    "https://example.com/assets/components/loader.js",
+    "https://example.com/assets/intro.js",
+    "https://example.com/assets/lazy.js"
+  ]);
+  const playlist = extractResourceReferences(
+    "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4,\nsegment-001.ts",
+    "application/vnd.apple.mpegurl",
+    "https://cdn.example.com/video/master.m3u8"
+  );
+  assert.deepEqual(playlist, [
+    "https://cdn.example.com/video/key.bin",
+    "https://cdn.example.com/video/segment-001.ts"
+  ]);
+});
+
+test("validation run persists with issue history", async () => {
+  const { database, server, directory } = createTestServer();
+  const project = database.createProject({ name: "Validation fixture", targetUrl: "https://example.com/" });
+  const crawl = database.createCrawlRun(project.id, 1, 0);
+  const reconstruction = database.createReconstructionRun(crawl.id);
+  const validation = database.createValidationRun(reconstruction.id);
+  database.updateValidationRun(validation.id, {
+    status: "completed",
+    score: 97,
+    issues: [{
+      severity: "info",
+      category: "build",
+      message: "Core build and static checks passed",
+      evidence: "Build completed",
+      suggestion: "Continue with visual testing."
+    }],
+    buildOutput: "built",
+    completedAt: "2026-12-01T00:00:00.000Z"
+  });
+  const saved = database.getValidationRun(validation.id);
+  assert.equal(saved?.status, "completed");
+  assert.equal(saved?.score, 97);
+  assert.equal(saved?.issues[0]?.category, "build");
+  await server.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("AI provider defaults disabled and sharing requires opt-in", async () => {
+  const { server, directory } = createTestServer();
+  const status = await server.inject({ method: "GET", url: "/api/ai/status" });
+  assert.equal(status.statusCode, 200);
+  assert.equal(status.json().status.configured, false);
+  assert.equal(status.json().status.provider, "disabled");
+
+  const noSharing = await server.inject({
+    method: "POST",
+    url: "/api/ai/tasks",
+    payload: {
+      taskType: "explain",
+      prompt: "Explain this validation issue in detail",
+      sharingEnabled: false
+    }
+  });
+
+  test("platform status search export and import work", async () => {
+    const { server, directory } = createTestServer();
+    const created = await server.inject({
+      method: "POST",
+      url: "/api/projects",
+      payload: { name: "Search fixture", targetUrl: "https://example.com/" }
+    });
+    assert.equal(created.statusCode, 201);
+    const project = created.json().project;
+
+    const exported = await server.inject({
+      method: "GET",
+      url: `/api/projects/${project.id}/export`
+    });
+    assert.equal(exported.statusCode, 200);
+    assert.equal(exported.json().format, "scrawler-project-v1");
+
+    const imported = await server.inject({
+      method: "POST",
+      url: "/api/projects/import",
+      payload: exported.json()
+    });
+    assert.equal(imported.statusCode, 201);
+
+    const search = await server.inject({
+      method: "GET",
+      url: "/api/search?q=Search"
+    });
+    assert.equal(search.statusCode, 200);
+    assert.equal(search.json().results.length, 2);
+
+    const status = await server.inject({ method: "GET", url: "/api/status" });
+    assert.equal(status.statusCode, 200);
+    assert.equal(status.json().status.projects, 2);
+
+    await server.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  test("local auth status is truthful and preview rejects missing reconstruction", async () => {
+    const { server, directory } = createTestServer();
+    const auth = await server.inject({ method: "GET", url: "/api/platform/auth" });
+    assert.equal(auth.statusCode, 200);
+    assert.equal(auth.json().auth.mode, "local-no-auth");
+    assert.equal(auth.json().auth.rbac, false);
+
+    const preview = await server.inject({
+      method: "GET",
+      url: "/api/reconstructions/missing/preview"
+    });
+    assert.equal(preview.statusCode, 404);
+
+    await server.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  assert.equal(noSharing.statusCode, 403);
+
+  await server.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});

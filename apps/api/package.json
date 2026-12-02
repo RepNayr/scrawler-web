@@ -1,0 +1,27 @@
+{
+  "name": "@extractor/api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --pretty false",
+    "lint": "tsc -p tsconfig.json --pretty false",
+    "test": "tsx --test test/**/*.test.ts"
+  },
+  "dependencies": {
+    "@extractor/shared": "*",
+    "@fastify/cors": "^10.0.1",
+    "es-module-lexer": "^1.7.0",
+    "fastify": "^5.2.0",
+    "fflate": "^0.8.3",
+    "parse5": "^7.3.0",
+    "playwright": "^1.65.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
