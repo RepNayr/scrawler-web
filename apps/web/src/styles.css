@@ -123,6 +123,7 @@ main { min-height: calc(100vh - 58px); background: #0b0d10; }
 .page-table article div { min-width: 0; display: grid; gap: 3px; }
 .page-table article strong { font-size: 12px; }
 .page-table article a { overflow: hidden; color: #7e9dcc; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.page-table .crawl-error { color: #e08c8c; font-size: 10px; overflow-wrap: anywhere; }
 .depth-badge { color: #7d8795; font-size: 10px; }
 .analysis-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 10px; }
 .token-list { display: grid; padding: 8px; }

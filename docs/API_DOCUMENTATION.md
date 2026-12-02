@@ -32,11 +32,13 @@ Returns API and database status.
 
 `GET /api/crawl-runs/:id`
 
+Each page result includes `crawlError` (`null` on success); failed page records retain a sanitized reason such as a navigation timeout. Page navigation defaults to a 90-second timeout, configurable with `CRAWLER_TIMEOUT_MS`.
+
 `POST /api/crawl-runs/:id/cancel`
 
 `GET /api/crawl-runs/:id/archive.zip`
 
-Downloads a ZIP with the settled browser DOM where available (original HTML source as fallback), a URL-shaped local site tree, rewritten links for captured pages/assets, screenshots, and a `manifest.json`. The ZIP contains a top-level `index.html` to browse captured pages. Images, stylesheets and their imports, scripts and module imports, fonts, and supported audio/video resources are included when they pass the public-URL, content-type, and size checks. Crawls wait for common loading indicators for up to 15 seconds before capturing the page; entrance/loading animations are therefore captured after completion rather than replayed. Serve the extracted folder over HTTP (for example `python -m http.server 8000`) rather than opening it through `file://` so JavaScript modules can run. Runtime APIs and framework-specific server-rendered route data may still prevent a fully offline mirror. The crawl must be terminal.
+Downloads a ZIP with the settled browser DOM where available (original HTML source as fallback), pages at their original URL paths, rewritten links for captured pages/assets, screenshots, and a `manifest.json`. The ZIP has no Scrawler landing page: the crawl's starting page is stored as root `index.html`, including when it redirected; other page paths are preserved. Supported images, stylesheets and imports, scripts, fonts, media, JSON, SVG, and model resources are followed without a per-file or total byte limit. Downloads stream to disk and ZIP generation streams files to the response, avoiding buffering the full site/archive in memory. The dashboard streams directly to a user-selected file in browsers with File System Access API support and uses a normal browser download elsewhere. The default has no asset-count cap; `CRAWLER_MAX_ASSETS_PER_PAGE` can set one, and each resource has a configurable timeout (`CRAWLER_RESOURCE_TIMEOUT_MS`, default 5 minutes). Text resources above 50 MiB are included, but not recursively scanned or rewritten. Crawls wait for common loading indicators for up to 15 seconds before capturing the page; entrance/loading animations are therefore captured after completion rather than replayed. Serve the extracted folder over HTTP (for example `python -m http.server 8000`) rather than opening it through `file://` so JavaScript modules can run. Runtime APIs and framework-specific server-rendered route data may still prevent a fully offline mirror. The crawl must be terminal.
 
 ## Analysis
 

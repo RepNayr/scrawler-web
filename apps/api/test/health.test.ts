@@ -6,7 +6,7 @@ import os from "node:os";
 import { unzipSync, strFromU8 } from "fflate";
 import { buildServer } from "../src/index.js";
 import { Database } from "../src/database.js";
-import { crawlAssetPath, crawlPageKey, crawlSourcePath } from "../src/crawl-archive.js";
+import { createCrawlArchive, crawlAssetPath, crawlPageKey, crawlSourcePath } from "../src/crawl-archive.js";
 import { extractResourceReferences } from "../src/crawler.js";
 
 function createTestServer() {
@@ -21,6 +21,33 @@ test("health endpoint reports a connected database", async () => {
   assert.equal(response.statusCode, 200);
   assert.equal(response.json().status, "ok");
   await server.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("persists crawl errors on failed pages", () => {
+  const { database, directory } = createTestServer();
+  const project = database.createProject({ name: "Failed page", targetUrl: "https://example.com/" });
+  const run = database.createCrawlRun(project.id, 2, 1);
+  database.addCrawledPage({
+    runId: run.id,
+    url: "https://example.com/slow-page",
+    title: "(crawl failed)",
+    statusCode: null,
+    crawlError: "Navigation timed out",
+    depth: 1,
+    htmlBytes: 0,
+    screenshotPath: null,
+    domSnapshotPath: null,
+    stylesheetUrls: [],
+    scriptUrls: [],
+    assetUrls: [],
+    extractedCss: [],
+    downloadedAssets: 0,
+    crawledAt: "2026-12-02T00:00:00.000Z"
+  });
+
+  assert.equal(database.listCrawledPages(run.id)[0]?.crawlError, "Navigation timed out");
+  database.close();
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
@@ -81,6 +108,7 @@ test("analyzer produces evidence-backed report", async () => {
     url: "https://example.com/",
     title: "Example",
     statusCode: 200,
+    crawlError: null,
     depth: 0,
     htmlBytes: 120,
     screenshotPath: null,
@@ -144,7 +172,7 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
   const playlistPath = crawlAssetPath(artifactsPath, run.id, pageKey, playlistUrl);
   const segmentPath = crawlAssetPath(artifactsPath, run.id, pageKey, segmentUrl);
   fs.mkdirSync(path.dirname(assetPath), { recursive: true });
-  const settledHtml = '<!doctype html><title>Settled DOM</title><link rel="stylesheet" href="https://example.com/styles/site.css"><script src="/scripts/intro.js"></script><script>window.heroPath="/images/hero.png"</script><a href="/about/">About</a><a href="/about">About alias</a><img src=/images/hero.png><audio src="https://media.example.net/audio/theme.mp3"></audio><video src="https://media.example.net/video/master.m3u8"></video>';
+  const settledHtml = '<!doctype html><title>Settled DOM</title><link rel="stylesheet" href="https://example.com/styles/site.css"><script src="/scripts/intro.js"></script><script>window.heroPath="/images/hero.png"</script><a href="/about/">About</a><a href="/about">About alias</a><img src=/images/hero.png data-lazy-src="/images/hero.png"><audio src="https://media.example.net/audio/theme.mp3"></audio><video src="https://media.example.net/video/master.m3u8"></video>';
   fs.writeFileSync(htmlPath, settledHtml);
   fs.writeFileSync(crawlSourcePath(artifactsPath, run.id, pageKey), settledHtml.replace("Settled DOM", "Original HTML source"));
   fs.writeFileSync(screenshotPath, Buffer.from([1, 2, 3]));
@@ -160,6 +188,7 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
     url: "https://example.com/",
     title: "Fixture",
     statusCode: 200,
+    crawlError: null,
     depth: 0,
     htmlBytes: 36,
     screenshotPath,
@@ -178,6 +207,7 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
     url: "https://example.com/about/",
     title: "About",
     statusCode: 200,
+    crawlError: null,
     depth: 1,
     htmlBytes: 34,
     screenshotPath: null,
@@ -199,17 +229,18 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
   assert.match(response.headers["content-type"] ?? "", /application\/zip/);
   assert.match(response.headers["content-disposition"] ?? "", /attachment/);
   const contents = unzipSync(new Uint8Array(response.rawPayload));
-  const rootPage = strFromU8(contents["site/index.html"]!);
+  const rootPage = strFromU8(contents["index.html"]!);
   assert.match(rootPage, /Settled DOM/);
   assert.doesNotMatch(rootPage, /Original HTML source/);
-  assert.match(rootPage, /href="\.\.\/assets\/example\.com\/styles\/site\.css"/);
-  assert.match(rootPage, /src="\.\.\/assets\/example\.com\/scripts\/intro\.js"/);
+  assert.match(rootPage, /href="\.\/assets\/example\.com\/styles\/site\.css"/);
+  assert.match(rootPage, /src="\.\/assets\/example\.com\/scripts\/intro\.js"/);
   assert.match(rootPage, /href="\.\/about\/index\.html"/);
-  assert.match(rootPage, /src="\.\.\/assets\/example\.com\/images\/hero\.png"/);
+  assert.match(rootPage, /src="\.\/assets\/example\.com\/images\/hero\.png"/);
+  assert.match(rootPage, /data-lazy-src="\.\/assets\/example\.com\/images\/hero\.png"/);
   assert.match(rootPage, /window\.heroPath="\/assets\/example\.com\/images\/hero\.png"/);
-  assert.match(rootPage, /src="\.\.\/assets\/media\.example\.net\/audio\/theme\.mp3"/);
-  assert.match(strFromU8(contents["site/about/index.html"]!), /<title>About<\/title>/);
-  assert.match(strFromU8(contents["index.html"]!), /site\/about\/index\.html/);
+  assert.match(rootPage, /src="\.\/assets\/media\.example\.net\/audio\/theme\.mp3"/);
+  assert.match(strFromU8(contents["about/index.html"]!), /<title>About<\/title>/);
+  assert.doesNotMatch(rootPage, /Scrawler website archive/);
   assert.equal(strFromU8(contents["assets/example.com/styles/site.css"]!), 'body { background-image: url("../images/hero.png"); image-set: image-set("/assets/example.com/images/hero.png" 1x); color: red }');
   assert.equal(strFromU8(contents["assets/example.com/scripts/intro.js"]!), 'import "./chunks/loader.js"; const textureUrl = "/assets/example.com/images/hero.png"; window.introAnimationStarted = true;');
   assert.equal(strFromU8(contents["assets/example.com/scripts/chunks/loader.js"]!), "window.loaderModuleLoaded = true;");
@@ -233,26 +264,41 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
-test("resource discovery follows CSS, JavaScript modules, and streaming playlists", () => {
+test("resource discovery follows CSS, JavaScript, JSON, SVG, and streaming references", () => {
   const css = extractResourceReferences(
-    '@import "./theme.css"; .hero { background: url(../img/hero.webp) }',
+    '@import "./theme.css"; .hero { background: url(../img/hero.webp); background-image: image-set("/img/hero@2x.avif" 2x) }',
     "text/css",
     "https://example.com/css/main.css"
   ).sort();
   assert.deepEqual(css, [
     "https://example.com/css/theme.css",
-    "https://example.com/img/hero.webp"
+    "https://example.com/img/hero.webp",
+    "https://example.com/img/hero@2x.avif"
   ]);
   const modules = extractResourceReferences(
-    'import "./intro.js"; export { default } from "./components/loader.js"; import("./lazy.js");',
+    'import "./intro.js"; export { default } from "./components/loader.js"; import("./lazy.js"); const texture = "/textures/scene.glb"; //# sourceMappingURL=./app.js.map',
     "text/javascript",
     "https://example.com/assets/app.js"
   ).sort();
   assert.deepEqual(modules, [
+    "https://example.com/assets/app.js.map",
     "https://example.com/assets/components/loader.js",
     "https://example.com/assets/intro.js",
-    "https://example.com/assets/lazy.js"
+    "https://example.com/assets/lazy.js",
+    "https://example.com/textures/scene.glb"
   ]);
+  const json = extractResourceReferences(
+    '{"animation":"/animations/intro.lottie"}',
+    "application/json",
+    "https://example.com/config"
+  );
+  assert.deepEqual(json, ["https://example.com/animations/intro.lottie"]);
+  const svg = extractResourceReferences(
+    '<svg><image href="../img/illustration.png" /></svg>',
+    "image/svg+xml",
+    "https://example.com/icons/scene.svg"
+  );
+  assert.deepEqual(svg, ["https://example.com/img/illustration.png"]);
   const playlist = extractResourceReferences(
     "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4,\nsegment-001.ts",
     "application/vnd.apple.mpegurl",
@@ -262,6 +308,45 @@ test("resource discovery follows CSS, JavaScript modules, and streaming playlist
     "https://cdn.example.com/video/key.bin",
     "https://cdn.example.com/video/segment-001.ts"
   ]);
+});
+
+test("a redirected depth-zero page is archived as the root homepage", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "extractor-redirected-home-"));
+  const artifactsPath = path.join(directory, "artifacts");
+  fs.mkdirSync(artifactsPath, { recursive: true });
+  const database = new Database(path.join(directory, "test.db"));
+  const project = database.createProject({ name: "Redirected home", targetUrl: "https://example.com/" });
+  const run = database.createCrawlRun(project.id, 1, 0);
+  const pageUrl = "https://example.com/en/";
+  const pagePath = path.join(artifactsPath, `${run.id}-homepage.html`);
+  fs.writeFileSync(pagePath, "<!doctype html><title>Localized homepage</title>");
+  database.addCrawledPage({
+    runId: run.id,
+    url: pageUrl,
+    title: "Localized homepage",
+    statusCode: 200,
+    crawlError: null,
+    depth: 0,
+    htmlBytes: 44,
+    screenshotPath: null,
+    domSnapshotPath: pagePath,
+    stylesheetUrls: [],
+    scriptUrls: [],
+    assetUrls: [],
+    extractedCss: [],
+    downloadedAssets: 0,
+    crawledAt: "2026-12-02T00:00:00.000Z"
+  });
+
+  const stream = await createCrawlArchive(run, database.listCrawledPages(run.id), artifactsPath);
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+  const contents = unzipSync(Buffer.concat(chunks));
+  assert.match(strFromU8(contents["index.html"]!), /Localized homepage/);
+  assert.equal(contents["en/index.html"], undefined);
+
+  database.close();
+  fs.rmSync(directory, { recursive: true, force: true });
 });
 
 test("validation run persists with issue history", async () => {

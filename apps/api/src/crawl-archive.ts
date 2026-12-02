@@ -1,10 +1,14 @@
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
-import { strToU8, zipSync } from "fflate";
+import { PassThrough, Readable } from "node:stream";
+import { strToU8, Zip, ZipPassThrough } from "fflate";
 import { init as initializeModuleLexer, parse as parseModule } from "es-module-lexer";
 import { parse, serialize, type DefaultTreeAdapterMap } from "parse5";
 import type { CrawledPage, CrawlRun } from "@extractor/shared";
+
+const MAX_TEXT_REWRITE_BYTES = 50 * 1024 * 1024;
 
 export function crawlPageKey(url: string): string {
   return createHash("sha256").update(url).digest("hex").slice(0, 20);
@@ -59,11 +63,11 @@ function urlArchivePath(input: string, root: string, page: boolean): string {
   }
   const finalName = appendQueryHash(segments[segments.length - 1], url.search);
   segments[segments.length - 1] = finalName;
-  return `${root}/${segments.join("/")}`;
+  return [root, segments.join("/")].filter(Boolean).join("/");
 }
 
 function pageArchivePath(url: string): string {
-  return urlArchivePath(url, "site", true);
+  return urlArchivePath(url, "", true);
 }
 
 function assetArchivePath(url: string): string {
@@ -90,10 +94,64 @@ function safeArtifactPath(artifactsPath: string, filePath: string | null): strin
   return resolved;
 }
 
-function addFile(files: Record<string, Uint8Array>, archivePath: string, filePath: string | null): boolean {
+type ArchiveEntry = { filePath: string } | { data: Uint8Array };
+
+function addFile(files: Map<string, ArchiveEntry>, archivePath: string, filePath: string | null): boolean {
   if (!filePath || !fs.existsSync(filePath) || !fs.lstatSync(filePath).isFile()) return false;
-  files[archivePath] = new Uint8Array(fs.readFileSync(filePath));
+  files.set(archivePath, { filePath });
   return true;
+}
+
+function createZipStream(files: Map<string, ArchiveEntry>): Readable {
+  const output = new PassThrough();
+  let drainPromise: Promise<void> | null = null;
+  const zip = new Zip((error, chunk, final) => {
+    if (output.destroyed) return;
+    if (error) {
+      output.destroy(error);
+      return;
+    }
+    if (chunk?.length && !output.write(Buffer.from(chunk))) {
+      const currentDrain = once(output, "drain").then(() => undefined);
+      drainPromise = drainPromise
+        ? Promise.all([drainPromise, currentDrain]).then(() => undefined)
+        : currentDrain;
+    }
+    if (final) output.end();
+  });
+  const waitForDrain = async () => {
+    if (drainPromise) {
+      const current = drainPromise;
+      drainPromise = null;
+      await Promise.race([
+        current,
+        once(output, "close").then(() => {
+          throw new Error("ARCHIVE_STREAM_CLOSED");
+        })
+      ]);
+    }
+  };
+  void (async () => {
+    for (const [filename, entry] of files) {
+      if (output.destroyed) return;
+      const zipFile = new ZipPassThrough(filename);
+      zip.add(zipFile);
+      if ("data" in entry) {
+        zipFile.push(entry.data, true);
+        await waitForDrain();
+        continue;
+      }
+      for await (const chunk of fs.createReadStream(entry.filePath)) {
+        zipFile.push(chunk);
+        await waitForDrain();
+        if (output.destroyed) return;
+      }
+      zipFile.push(new Uint8Array(), true);
+      await waitForDrain();
+    }
+    zip.end();
+  })().catch((error: unknown) => output.destroy(error instanceof Error ? error : new Error(String(error))));
+  return output;
 }
 
 function relativeArchivePath(fromPath: string, toPath: string): string {
@@ -259,9 +317,20 @@ function rewriteHtml(
   const rewriteNode = (node: DefaultTreeAdapterMap["node"]): void => {
     if ("tagName" in node) {
       for (const attribute of node.attrs) {
-        if (attribute.name === "srcset" || attribute.name === "imagesrcset") {
+        if (["srcset", "imagesrcset", "data-srcset", "data-lazy-srcset"].includes(attribute.name)) {
           attribute.value = rewriteSrcset(attribute.value, pageUrl, pagePath, pagePaths, assetPaths);
-        } else if (["src", "href", "poster", "xlink:href", "data-src", "data-original"].includes(attribute.name)) {
+        } else if ([
+          "src",
+          "href",
+          "poster",
+          "xlink:href",
+          "data-src",
+          "data-lazy-src",
+          "data-original",
+          "data-background",
+          "data-bg",
+          "data-poster"
+        ].includes(attribute.name)) {
           attribute.value = rewriteReference(attribute.value, pageUrl, pagePath, pagePaths, assetPaths);
         } else if (attribute.name === "style") {
           attribute.value = rewriteCss(attribute.value, pageUrl, pagePath, pagePaths, assetPaths);
@@ -285,16 +354,12 @@ function rewriteHtml(
   return serialize(document);
 }
 
-function escapeHtml(value: string): string {
-  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("\"", "&quot;");
-}
-
 export async function createCrawlArchive(
   run: CrawlRun,
   pages: CrawledPage[],
   artifactsPath: string
-): Promise<Uint8Array> {
-  const files: Record<string, Uint8Array> = {};
+): Promise<Readable> {
+  const files = new Map<string, ArchiveEntry>();
   const mappedAssetPaths = new Set<string>();
   const pagePaths = new Map<string, string>();
   const assetPaths = new Map<string, string>();
@@ -303,7 +368,7 @@ export async function createCrawlArchive(
   for (const page of pages) {
     const normalized = normalizedUrl(page.url, page.url);
     if (!normalized) continue;
-    const archivePath = pageArchivePath(normalized);
+    const archivePath = page.depth === 0 ? "index.html" : pageArchivePath(normalized);
     pagePaths.set(normalized, archivePath);
     const alias = new URL(normalized);
     if (alias.pathname !== "/") {
@@ -333,7 +398,7 @@ export async function createCrawlArchive(
 
   const archivedPages = pages.map((page, index) => {
     const pageNumber = index + 1;
-    const pagePath = pagePaths.get(normalizedUrl(page.url, page.url) ?? "") ?? `site/page-${pageNumber}.html`;
+    const pagePath = pagePaths.get(normalizedUrl(page.url, page.url) ?? "") ?? `page-${pageNumber}.html`;
     const screenshotPath = `screenshots/page-${String(pageNumber).padStart(3, "0")}.png`;
     const rawSource = crawlSourcePath(artifactsPath, run.id, pageKeys[index]);
     const settledHtml = safeArtifactPath(artifactsPath, page.domSnapshotPath);
@@ -341,13 +406,13 @@ export async function createCrawlArchive(
     const sourceHtml = settledHtml && fs.existsSync(settledHtml) ? settledHtml : originalHtml;
     let htmlPath: string | null = null;
     if (sourceHtml && fs.existsSync(sourceHtml) && fs.lstatSync(sourceHtml).isFile()) {
-      files[pagePath] = strToU8(rewriteHtml(
+      files.set(pagePath, { data: strToU8(rewriteHtml(
         fs.readFileSync(sourceHtml, "utf8"),
         page.url,
         pagePath,
         pagePaths,
         assetPaths
-      ));
+      )) });
       htmlPath = pagePath;
     }
     const screenshotSource = safeArtifactPath(artifactsPath, page.screenshotPath);
@@ -357,6 +422,7 @@ export async function createCrawlArchive(
       url: page.url,
       title: page.title,
       statusCode: page.statusCode,
+      crawlError: page.crawlError,
       depth: page.depth,
       path: htmlPath,
       screenshotPath: hasScreenshot ? screenshotPath : null,
@@ -385,17 +451,19 @@ export async function createCrawlArchive(
     const extension = path.extname(new URL(url).pathname).toLowerCase();
     if (!stylesheetUrls.has(url) && !scriptUrls.has(url) &&
       ![".css", ".js", ".mjs", ".m3u8", ".mpd"].includes(extension)) continue;
-    const source = files[archivePath];
-    if (source) {
+    const entry = files.get(archivePath);
+    if (entry) {
+      if ("filePath" in entry && fs.statSync(entry.filePath).size > MAX_TEXT_REWRITE_BYTES) continue;
+      const source = "data" in entry ? entry.data : new Uint8Array(fs.readFileSync(entry.filePath));
       const contents = new TextDecoder().decode(source);
       if (extension === ".css" || stylesheetUrls.has(url)) {
-        files[archivePath] = strToU8(rewriteCss(contents, url, archivePath, pagePaths, assetPaths));
+        files.set(archivePath, { data: strToU8(rewriteCss(contents, url, archivePath, pagePaths, assetPaths)) });
       } else if (scriptUrls.has(url) || extension === ".js" || extension === ".mjs") {
-        files[archivePath] = strToU8(await rewriteJavaScriptModules(contents, url, archivePath, assetPaths));
+        files.set(archivePath, { data: strToU8(await rewriteJavaScriptModules(contents, url, archivePath, assetPaths)) });
       } else if (extension === ".m3u8") {
-        files[archivePath] = strToU8(rewriteHlsManifest(contents, url, archivePath, assetPaths));
+        files.set(archivePath, { data: strToU8(rewriteHlsManifest(contents, url, archivePath, assetPaths)) });
       } else {
-        files[archivePath] = strToU8(rewriteDashManifest(contents, url, archivePath, assetPaths));
+        files.set(archivePath, { data: strToU8(rewriteDashManifest(contents, url, archivePath, assetPaths)) });
       }
     }
   }
@@ -412,8 +480,8 @@ export async function createCrawlArchive(
           addUnmapped(absolute, relative);
         } else if (entry.isFile() && !mappedAssetPaths.has(path.resolve(absolute))) {
           const archivePath = `assets/unmapped/${relative}`;
-          if (!files[archivePath]) {
-            files[archivePath] = new Uint8Array(fs.readFileSync(absolute));
+          if (!files.has(archivePath)) {
+            files.set(archivePath, { filePath: absolute });
             unmappedAssets++;
           }
         }
@@ -437,27 +505,19 @@ export async function createCrawlArchive(
     pages: archivedPages,
     unmappedAssets,
     limitations: [
-      "Serve the extracted directory over HTTP, then open site/index.html to browse the local page mirror and captured local assets.",
+      "Serve the extracted directory over HTTP; index.html is the crawl's starting page, including when it redirected.",
       "Runtime JavaScript requests, authenticated content, browser storage, DRM-protected media, and uncaptured lazy resources may still require the original site.",
+      "Text assets larger than 50 MiB are included, but are not recursively scanned or rewritten.",
       "Only pages discovered within the crawl's configured same-origin page and depth limits are included."
     ]
   };
-  files["manifest.json"] = strToU8(JSON.stringify(manifest, null, 2));
-  const pageLinks = archivedPages
-    .filter((page): page is typeof page & { path: string } => Boolean(page.path))
-    .map((page) => `<li><a href="${escapeHtml(encodeArchivePath(page.path))}">${escapeHtml(page.title || page.url)}</a><small>${escapeHtml(page.url)}</small></li>`)
-    .join("\n");
-  files["index.html"] = strToU8(
-    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Scrawler archive</title>` +
-    `<style>body{max-width:900px;margin:48px auto;padding:0 20px;font:16px/1.5 system-ui;background:#0e1117;color:#e6edf3}a{color:#8ab4ff}li{margin:12px 0}small{display:block;color:#9da7b3;font-size:12px}</style></head>` +
-    `<body><h1>Scrawler website archive</h1><p>${archivedPages.length} captured page(s)</p><ul>${pageLinks}</ul></body></html>`
-  );
-  files["README.txt"] = strToU8(
+  files.set("manifest.json", { data: strToU8(JSON.stringify(manifest, null, 2)) });
+  files.set("README.txt", { data: strToU8(
     "Scrawler website archive\n\n" +
-    "Serve this folder over HTTP (for example: python -m http.server 8000) and open http://localhost:8000. Opening over file:// can block JavaScript modules and other browser features. The root index.html links captured pages; the website root is site/index.html.\n" +
+    "Serve this folder over HTTP (for example: python -m http.server 8000) and open http://localhost:8000. Opening over file:// can block JavaScript modules and other browser features. The crawl's starting page is at root index.html, including when it redirected; other pages keep their original URL paths.\n" +
     "Pages use the settled browser DOM when available, so loading/entrance animations are captured after they complete rather than replayed. Pages and downloaded assets are stored in URL-shaped folders, and known local references are rewritten to use the archived files.\n" +
     "See manifest.json for source URLs, capture status, and limitations.\n" +
     "Use this archive only for websites you own or are authorized to archive.\n"
-  );
-  return zipSync(files, { level: 1 });
+  ) });
+  return createZipStream(files);
 }

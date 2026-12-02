@@ -52,13 +52,17 @@ export async function getCrawlRun(id: string): Promise<{ run: CrawlRun; pages: C
   return await response.json() as { run: CrawlRun; pages: CrawledPage[] };
 }
 
-export async function getCrawlArchive(id: string): Promise<Blob> {
-  const response = await fetch(`/api/crawl-runs/${id}/archive.zip`);
+export async function fetchCrawlArchive(id: string): Promise<Response> {
+  const response = await fetch(`/api/crawl-runs/${encodeURIComponent(id)}/archive.zip`);
   if (!response.ok) {
-    const data = await response.json() as { error?: { message?: string } };
-    throw new Error(data.error?.message ?? "Could not download crawl archive");
+    let message = `Could not download crawl archive (HTTP ${response.status})`;
+    if (response.headers.get("content-type")?.includes("application/json")) {
+      const data = await response.json() as { error?: { message?: string } };
+      message = data.error?.message ?? message;
+    }
+    throw new Error(message);
   }
-  return response.blob();
+  return response;
 }
 
 export async function cancelCrawl(id: string): Promise<CrawlRun> {

@@ -1,18 +1,26 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { chromium, type Browser, type Page } from "playwright";
 import type { Database } from "./database.js";
 import { config } from "./config.js";
 import { assertPublicHttpUrl } from "./url-safety.js";
 import { crawlAssetPath, crawlPageKey, crawlSourcePath } from "./crawl-archive.js";
 
-const MAX_ASSETS_PER_PAGE = 400;
-const MAX_STATIC_ASSET_BYTES = 20 * 1024 * 1024;
-const MAX_MEDIA_ASSET_BYTES = 100 * 1024 * 1024;
-const MAX_TOTAL_ASSET_BYTES = 250 * 1024 * 1024;
 const LOAD_STATE_TIMEOUT_MS = 5_000;
 const LOADER_SETTLE_TIMEOUT_MS = 15_000;
+const MAX_INLINE_TEXT_ASSET_BYTES = 50 * 1024 * 1024;
+const ASSET_EXTENSIONS = /^(?:avif|jxl|apng|webp|png|jpe?g|gif|svgz?|ico|woff2?|ttf|otf|eot|css|m?js|map|wasm|json|webmanifest|mp4|m4v|mov|webm|mkv|avi|ogv|mp3|m4a|aac|wav|ogg|opus|flac|midi?|aiff|m3u8|mpd|m4s|ts|glb|gltf|bin|obj|mtl|fbx|stl|usdz|ktx2?|basis|hdr|exr|pdf|xml|txt|lottie|dae|3ds|ply)$/i;
+const ASSET_REFERENCE_PATTERN = /(["'`])((?:(?:https?:)?\/\/[^"'`\s\\]+|\/[^"'`\s\\]+|\.\.?\/[^"'`\s\\]+)\.(?:avif|jxl|apng|webp|png|jpe?g|gif|svgz?|ico|woff2?|ttf|otf|eot|css|m?js|map|wasm|json|webmanifest|mp4|m4v|mov|webm|mkv|avi|ogv|mp3|m4a|aac|wav|ogg|opus|flac|midi?|aiff|m3u8|mpd|m4s|ts|glb|gltf|bin|obj|mtl|fbx|stl|usdz|ktx2?|basis|hdr|exr|pdf|xml|txt|lottie|dae|3ds|ply)(?:[?#][^"'`\s\\]*)?)\1/gi;
+
+function pageFailureMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : "Page crawl failed";
+  return message
+    .replace(/(https?:\/\/[^\s"'<>?#]+)[?#][^\s"'<>]*/g, "$1")
+    .slice(0, 1000);
+}
 
 const JAVASCRIPT_TYPES = new Set([
   "text/javascript",
@@ -43,13 +51,24 @@ export function extractResourceReferences(body: string, contentType: string, bas
       add(match[2] ?? match[3] ?? "");
     }
     for (const match of body.matchAll(/@import\s+(?:url\(\s*)?(["'])(.*?)\1/gi)) add(match[2]);
+    for (const match of body.matchAll(ASSET_REFERENCE_PATTERN)) add(match[2]);
   }
 
   if (JAVASCRIPT_TYPES.has(type) || /\.(?:m?js)(?:$|[?#])/i.test(baseUrl)) {
     const importPattern = /\b(?:import|export)\s+(?:[^'"]*?\s+from\s*)?(["'])([^"']+)\1|\bimport\s*\(\s*(["'])([^"']+)\3\s*\)|\bnew\s+URL\(\s*(["'])([^"']+)\5\s*,\s*import\.meta\.url\s*\)/g;
     for (const match of body.matchAll(importPattern)) add(match[2] ?? match[4] ?? match[6] ?? "");
+    for (const match of body.matchAll(/[#@]\s*sourceMappingURL\s*=\s*([^\s*]+)/g)) add(match[1]);
+    for (const match of body.matchAll(ASSET_REFERENCE_PATTERN)) add(match[2]);
   }
 
+  if (type === "application/json" || type.endsWith("+json") || /\.json(?:$|[?#])/i.test(baseUrl)) {
+    for (const match of body.matchAll(ASSET_REFERENCE_PATTERN)) add(match[2]);
+  }
+
+  if (type === "image/svg+xml" || /\.svgz?(?:$|[?#])/i.test(baseUrl)) {
+    for (const match of body.matchAll(/<(?:image|use|feImage|script)\b[^>]*(?:href|xlink:href)\s*=\s*(["'])(.*?)\1/gi)) add(match[2]);
+    for (const match of body.matchAll(/url\(\s*(?:(["'])(.*?)\1|([^)]*?))\s*\)/gi)) add(match[2] ?? match[3] ?? "");
+  }
   if (
     type === "application/vnd.apple.mpegurl" ||
     type === "application/x-mpegurl" ||
@@ -72,7 +91,7 @@ export function extractResourceReferences(body: string, contentType: string, bas
 
 function isStaticResource(contentType: string, url: URL): boolean {
   const type = contentType.split(";")[0].trim().toLowerCase();
-  const extension = path.extname(url.pathname).toLowerCase();
+  const extension = path.extname(url.pathname).slice(1).toLowerCase();
   return /^(image|font|audio|video)\//.test(type) ||
     [
       "text/css",
@@ -86,9 +105,11 @@ function isStaticResource(contentType: string, url: URL): boolean {
       "application/x-font-ttf",
       "application/vnd.apple.mpegurl",
       "application/x-mpegurl",
-      "application/dash+xml"
+      "application/dash+xml",
+      "model/gltf+json",
+      "model/gltf-binary"
     ].includes(type) ||
-    /\.(css|m?js|wasm|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp4|m4v|mov|webm|mkv|avi|mp3|m4a|aac|wav|ogg|opus|flac|m3u8|mpd|m4s|ts)$/i.test(extension);
+    ASSET_EXTENSIONS.test(extension);
 }
 
 export class Crawler {
@@ -156,7 +177,6 @@ export class Crawler {
       }
       const visited = new Set<string>();
       let pagesCrawled = 0;
-      let totalAssetBytes = 0;
 
       while (queue.length > 0 && pagesCrawled < maxPages && !this.cancelled.has(runId)) {
         const item = queue.shift()!;
@@ -178,7 +198,7 @@ export class Crawler {
           if (target.origin !== origin) continue;
           if (this.isRobotsBlocked(target.pathname, robotsDisallows)) continue;
           const response = await page.goto(target.toString(), {
-            waitUntil: "domcontentloaded",
+            waitUntil: "commit",
             timeout: config.crawlerTimeoutMs
           });
           const finalTarget = await assertPublicHttpUrl(page.url());
@@ -207,18 +227,22 @@ export class Crawler {
             scripts: Array.from(document.querySelectorAll<HTMLScriptElement>("script[src]"))
               .map((element) => element.src),
             assets: Array.from(document.querySelectorAll<HTMLElement>(
-              "img[src], img[srcset], source[src], source[srcset], [data-src], [data-lazy-src], [data-original], [data-srcset]"
+              "img[src], img[srcset], source[src], source[srcset], [data-src], [data-lazy-src], [data-original], [data-srcset], [data-lazy-srcset], [data-background], [data-bg], [data-poster]"
             ))
               .flatMap((element) => {
                 const values = [
                   element.getAttribute("src"),
                   element.getAttribute("data-src"),
                   element.getAttribute("data-lazy-src"),
-                  element.getAttribute("data-original")
+                  element.getAttribute("data-original"),
+                  element.getAttribute("data-background"),
+                  element.getAttribute("data-bg"),
+                  element.getAttribute("data-poster")
                 ].filter((value): value is string => Boolean(value));
                 const srcsets = [
                   element.getAttribute("srcset"),
-                  element.getAttribute("data-srcset")
+                  element.getAttribute("data-srcset"),
+                  element.getAttribute("data-lazy-srcset")
                 ].filter((value): value is string => Boolean(value))
                   .flatMap((value) => value.split(",").map((entry) => entry.trim().split(/\s+/)[0]).filter(Boolean));
                 return [...values, ...srcsets].flatMap((value) => {
@@ -236,8 +260,11 @@ export class Crawler {
                 return [(element as HTMLSourceElement | HTMLTrackElement).src].filter(Boolean);
               }),
             resources: performance.getEntriesByType("resource").map((entry) => entry.name),
-            inlineCss: Array.from(document.querySelectorAll("style"))
-              .map((element) => element.textContent ?? "")
+            inlineCss: [
+              ...Array.from(document.querySelectorAll("style")).map((element) => element.textContent ?? ""),
+              ...Array.from(document.querySelectorAll<HTMLElement>("[style]"))
+                .map((element) => element.getAttribute("style") ?? "")
+            ]
           }));
           const extractedCss = await page.evaluate(() => {
             const values: string[] = [];
@@ -257,7 +284,9 @@ export class Crawler {
             ...resourceUrls.media,
             ...resourceUrls.assets,
             ...resourceUrls.resources,
-            ...observedResourceUrls
+            ...observedResourceUrls,
+            ...resourceUrls.inlineCss.flatMap((css) => extractResourceReferences(css, "text/css", pageUrl)),
+            ...extractedCss.flatMap((css) => extractResourceReferences(css, "text/css", pageUrl))
           ])).filter((resourceUrl) => {
             try {
               const protocol = new URL(resourceUrl).protocol;
@@ -265,14 +294,12 @@ export class Crawler {
             } catch {
               return false;
             }
-          }).slice(0, MAX_ASSETS_PER_PAGE);
+          }).slice(0, config.crawlerMaxAssetsPerPage);
           const downloaded = await this.downloadAssets(
             runId,
             pageKey,
-            discoveredAssets,
-            MAX_TOTAL_ASSET_BYTES - totalAssetBytes
+            discoveredAssets
           );
-          totalAssetBytes += downloaded.bytes;
           const screenshotName = `${runId}-${pageKey}.png`;
           const screenshotPath = path.join(config.artifactsPath, screenshotName);
           const domSnapshotName = `${runId}-${pageKey}.html`;
@@ -285,6 +312,7 @@ export class Crawler {
             url: pageUrl,
             title: title || "(untitled)",
             statusCode: response?.status() ?? null,
+            crawlError: null,
             depth: item.depth,
             htmlBytes: Buffer.byteLength(html),
             screenshotPath,
@@ -315,12 +343,14 @@ export class Crawler {
             }
           }
         } catch (error) {
-          const message = error instanceof Error ? error.message : "Page crawl failed";
+          const message = pageFailureMessage(error);
+          console.warn(`Failed to crawl page ${new URL(normalized).pathname}: ${message}`);
           database.addCrawledPage({
             runId,
             url: normalized,
             title: "(crawl failed)",
             statusCode: null,
+            crawlError: message,
             depth: item.depth,
             htmlBytes: 0,
             screenshotPath: null,
@@ -449,7 +479,7 @@ export class Crawler {
       await assertPublicHttpUrl(target.toString());
       const response = await fetch(target, {
         redirect: "manual",
-        signal: AbortSignal.timeout(10_000)
+        signal: AbortSignal.timeout(config.crawlerResourceTimeoutMs)
       });
       if (response.status < 300 || response.status >= 400) return response;
       const location = response.headers.get("location");
@@ -491,17 +521,15 @@ export class Crawler {
   private async downloadAssets(
     runId: string,
     pageKey: string,
-    assetUrls: string[],
-    remainingBytes: number
-  ): Promise<{ count: number; bytes: number; assetUrls: string[] }> {
+    assetUrls: string[]
+  ): Promise<{ count: number; assetUrls: string[] }> {
     const assetDirectory = path.join(config.artifactsPath, `${runId}-assets`, pageKey);
     fs.mkdirSync(assetDirectory, { recursive: true });
     let count = 0;
-    let bytesDownloaded = 0;
     const seen = new Set<string>();
     const queue = [...assetUrls];
     let cursor = 0;
-    while (cursor < queue.length && seen.size < MAX_ASSETS_PER_PAGE && remainingBytes > 0) {
+    while (cursor < queue.length && seen.size < config.crawlerMaxAssetsPerPage) {
       const assetUrl = queue[cursor++];
       let url: URL;
       try {
@@ -513,7 +541,7 @@ export class Crawler {
       const normalizedUrl = url.toString();
       if (seen.has(normalizedUrl)) continue;
       seen.add(normalizedUrl);
-      if (remainingBytes <= 0) break;
+      let filePath: string | null = null;
       try {
         const response = await this.fetchPublicResource(url);
         if (!response.ok) {
@@ -525,51 +553,37 @@ export class Crawler {
           await response.body?.cancel();
           continue;
         }
-        const sizeHeader = Number(response.headers.get("content-length") ?? 0);
-        const isMedia = /^(audio|video)\//.test(contentType) ||
-          /\.(mp4|m4v|mov|webm|mkv|avi|mp3|m4a|aac|wav|ogg|opus|flac|m3u8|mpd|m4s|ts)$/i.test(url.pathname);
-        const sizeLimit = Math.min(isMedia ? MAX_MEDIA_ASSET_BYTES : MAX_STATIC_ASSET_BYTES, remainingBytes);
-        if (sizeHeader > sizeLimit) {
-          await response.body.cancel();
+        filePath = crawlAssetPath(config.artifactsPath, runId, pageKey, normalizedUrl);
+        await pipeline(Readable.from(response.body), fs.createWriteStream(filePath));
+        const fileSize = fs.statSync(filePath).size;
+        if (fileSize === 0) {
+          fs.rmSync(filePath, { force: true });
           continue;
         }
-
-        const reader = response.body.getReader();
-        const chunks: Uint8Array[] = [];
-        let totalBytes = 0;
-        let exceededLimit = false;
-        while (true) {
-          const result = await reader.read();
-          if (result.done) break;
-          totalBytes += result.value.byteLength;
-          if (totalBytes > sizeLimit) {
-            exceededLimit = true;
-            await reader.cancel();
-            break;
-          }
-          chunks.push(result.value);
-        }
-        if (exceededLimit || totalBytes === 0) continue;
-        const bytes = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)), totalBytes);
-        const filePath = crawlAssetPath(config.artifactsPath, runId, pageKey, normalizedUrl);
-        fs.writeFileSync(filePath, bytes);
         count++;
-        bytesDownloaded += totalBytes;
-        remainingBytes -= totalBytes;
 
         const extension = path.extname(url.pathname).toLowerCase();
         const isTextResource = contentType === "text/css" || JAVASCRIPT_TYPES.has(contentType) ||
+          contentType === "application/json" || contentType.endsWith("+json") ||
+          contentType === "image/svg+xml" ||
           contentType === "application/vnd.apple.mpegurl" || contentType === "application/x-mpegurl" ||
           contentType === "application/dash+xml" ||
-          /\.(css|m?js|m3u8|mpd)$/i.test(extension);
-        if (isTextResource && seen.size + queue.length < MAX_ASSETS_PER_PAGE) {
+          /\.(css|m?js|map|json|webmanifest|svgz?|m3u8|mpd|xml)$/i.test(extension);
+        if (isTextResource && fileSize <= MAX_INLINE_TEXT_ASSET_BYTES &&
+          seen.size + queue.length < config.crawlerMaxAssetsPerPage) {
           const resourceBase = response.url || normalizedUrl;
-          queue.push(...extractResourceReferences(new TextDecoder().decode(bytes), contentType, resourceBase));
+          for (const reference of extractResourceReferences(fs.readFileSync(filePath, "utf8"), contentType, resourceBase)) {
+            queue.push(reference);
+          }
         }
-      } catch {
-        // Inaccessible or unsafe assets remain URL evidence only.
+      } catch (error) {
+        if (filePath && fs.existsSync(filePath)) fs.rmSync(filePath, { force: true });
+        console.warn(
+          `Failed to capture crawl asset ${url.origin}${url.pathname}:`,
+          error instanceof Error ? error.name : "UnknownError"
+        );
       }
     }
-    return { count, bytes: bytesDownloaded, assetUrls: [...seen] };
+    return { count, assetUrls: [...seen] };
   }
 }

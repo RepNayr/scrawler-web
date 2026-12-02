@@ -38,8 +38,8 @@ import {
   getAiTasks,
   getCheckpoints,
   getCrawlRun,
-  getCrawlArchive,
   getCrawlRuns,
+  fetchCrawlArchive,
   getProject,
   getProjects,
   getReconstructions,
@@ -53,6 +53,12 @@ import {
   startReconstruction,
   validateReconstruction
 } from "./api";
+
+type SaveFilePickerWindow = Window & {
+  showSaveFilePicker?: (options: { suggestedName: string }) => Promise<{
+    createWritable: () => Promise<WritableStream<Uint8Array>>;
+  }>;
+};
 
 function AppLayout({ children }: { children: React.ReactNode }) {
   const [collapsed, setCollapsed] = useState(false);
@@ -358,18 +364,31 @@ function ProjectOverview() {
 
   async function downloadArchive() {
     if (!selected) return;
+    const runId = selected.run.id;
+    const filename = `scrawler-crawl-${runId}.zip`;
+    setError("");
     setDownloadingArchive(true);
     try {
-      const archive = await getCrawlArchive(selected.run.id);
-      const objectUrl = URL.createObjectURL(archive);
+      const pickerWindow = window as SaveFilePickerWindow;
+      if (pickerWindow.showSaveFilePicker) {
+        const fileHandle = await pickerWindow.showSaveFilePicker({ suggestedName: filename });
+        const response = await fetchCrawlArchive(runId);
+        if (!response.body) throw new Error("The archive response did not contain a file stream");
+        await response.body.pipeTo(await fileHandle.createWritable());
+        return;
+      }
+
+      const response = await fetchCrawlArchive(runId);
+      const objectUrl = URL.createObjectURL(await response.blob());
       const link = document.createElement("a");
       link.href = objectUrl;
-      link.download = `scrawler-crawl-${selected.run.id}.zip`;
+      link.download = filename;
       document.body.append(link);
       link.click();
       link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
     } catch (requestError) {
+      if (requestError instanceof DOMException && requestError.name === "AbortError") return;
       setError(requestError instanceof Error ? requestError.message : "Could not download crawl archive");
     } finally {
       setDownloadingArchive(false);
@@ -544,7 +563,7 @@ function ProjectOverview() {
               {selected && selected.run.status !== "pending" && selected.run.status !== "running" && (
                 <button className="archive-download-button" onClick={() => void downloadArchive()} disabled={downloadingArchive} aria-busy={downloadingArchive}>
                   <Download size={15} />
-                  <span>{downloadingArchive ? "Preparing ZIP…" : "Download archive"}</span>
+                  <span>{downloadingArchive ? "Saving ZIP…" : "Download archive"}</span>
                   <strong>ZIP</strong>
                 </button>
               )}
@@ -558,8 +577,12 @@ function ProjectOverview() {
               {selected.pages.map((page) => (
                 <article key={page.id}>
                   <span className="depth-badge">D{page.depth}</span>
-                  <div><strong>{page.title}</strong><a href={page.url} target="_blank" rel="noreferrer">{page.url}</a></div>
-                  <span className="status">{page.statusCode ?? "error"}</span>
+                  <div>
+                    <strong>{page.title}</strong>
+                    <a href={page.url} target="_blank" rel="noreferrer">{page.url}</a>
+                    {page.crawlError && <small className="crawl-error">{page.crawlError}</small>}
+                  </div>
+                  <span className={`status ${page.crawlError ? "failed" : ""}`}>{page.statusCode ?? "error"}</span>
                 </article>
               ))}
             </div>

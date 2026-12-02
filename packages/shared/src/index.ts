@@ -42,6 +42,7 @@ export interface CrawledPage {
   url: string;
   title: string;
   statusCode: number | null;
+  crawlError: string | null;
   depth: number;
   htmlBytes: number;
   screenshotPath: string | null;

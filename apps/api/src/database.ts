@@ -40,6 +40,7 @@ export class Database {
         url TEXT NOT NULL,
         title TEXT NOT NULL,
         status_code INTEGER,
+        crawl_error TEXT,
         depth INTEGER NOT NULL,
         html_bytes INTEGER NOT NULL,
         screenshot_path TEXT,
@@ -135,7 +136,8 @@ export class Database {
       script_urls: "TEXT NOT NULL DEFAULT '[]'",
       asset_urls: "TEXT NOT NULL DEFAULT '[]'",
       extracted_css: "TEXT NOT NULL DEFAULT '[]'",
-      downloaded_assets: "INTEGER NOT NULL DEFAULT 0"
+      downloaded_assets: "INTEGER NOT NULL DEFAULT 0",
+      crawl_error: "TEXT"
     };
     for (const [name, definition] of Object.entries(additions)) {
       if (!columns.includes(name)) {
@@ -235,9 +237,9 @@ export class Database {
   addCrawledPage(page: Omit<CrawledPage, "id">): CrawledPage {
     const result: CrawledPage = { id: randomUUID(), ...page };
     this.db.prepare(
-      "INSERT INTO crawled_pages (id, run_id, url, title, status_code, depth, html_bytes, screenshot_path, dom_snapshot_path, stylesheet_urls, script_urls, asset_urls, extracted_css, downloaded_assets, crawled_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      "INSERT INTO crawled_pages (id, run_id, url, title, status_code, crawl_error, depth, html_bytes, screenshot_path, dom_snapshot_path, stylesheet_urls, script_urls, asset_urls, extracted_css, downloaded_assets, crawled_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     ).run(
-      result.id, result.runId, result.url, result.title, result.statusCode, result.depth,
+      result.id, result.runId, result.url, result.title, result.statusCode, result.crawlError, result.depth,
       result.htmlBytes, result.screenshotPath, result.domSnapshotPath,
       JSON.stringify(result.stylesheetUrls), JSON.stringify(result.scriptUrls),
       JSON.stringify(result.assetUrls), JSON.stringify(result.extractedCss),
@@ -248,7 +250,7 @@ export class Database {
 
   listCrawledPages(runId: string): CrawledPage[] {
     const rows = this.db.prepare(
-      "SELECT id, run_id, url, title, status_code, depth, html_bytes, screenshot_path, dom_snapshot_path, stylesheet_urls, script_urls, asset_urls, extracted_css, downloaded_assets, crawled_at FROM crawled_pages WHERE run_id = ? ORDER BY crawled_at, rowid"
+      "SELECT id, run_id, url, title, status_code, crawl_error, depth, html_bytes, screenshot_path, dom_snapshot_path, stylesheet_urls, script_urls, asset_urls, extracted_css, downloaded_assets, crawled_at FROM crawled_pages WHERE run_id = ? ORDER BY crawled_at, rowid"
     ).all(runId);
     return rows.map((row) => ({
       id: String(row.id),
@@ -256,6 +258,7 @@ export class Database {
       url: String(row.url),
       title: String(row.title),
       statusCode: row.status_code == null ? null : Number(row.status_code),
+      crawlError: row.crawl_error == null ? null : String(row.crawl_error),
       depth: Number(row.depth),
       htmlBytes: Number(row.html_bytes),
       screenshotPath: row.screenshot_path == null ? null : String(row.screenshot_path),

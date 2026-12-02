@@ -264,7 +264,7 @@ export function buildServer(database = new Database(config.databasePath), artifa
     reply
       .header("Content-Type", "application/zip")
       .header("Content-Disposition", `attachment; filename="scrawler-crawl-${run.id}.zip"`);
-    return reply.send(Buffer.from(archive));
+    return reply.send(archive);
   });
 
   app.post<{ Params: { id: string } }>("/api/crawl-runs/:id/analyze", async (request, reply) => {

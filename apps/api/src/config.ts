@@ -1,6 +1,8 @@
 import path from "node:path";
 
 const crawlerSettleDelay = Number(process.env.CRAWLER_SETTLE_DELAY_MS ?? 3000);
+const configuredCrawlerMaxAssetsPerPage = Number(process.env.CRAWLER_MAX_ASSETS_PER_PAGE ?? 0);
+const crawlerResourceTimeout = Number(process.env.CRAWLER_RESOURCE_TIMEOUT_MS ?? 300000);
 
 function resolveFromWorkspace(relativePath: string): string {
   const cwd = process.cwd();
@@ -18,7 +20,13 @@ export const config = {
   logLevel: process.env.LOG_LEVEL ?? "info",
   crawlerMaxConcurrent: Number(process.env.CRAWLER_MAX_CONCURRENT ?? 2),
   crawlerMaxPages: Number(process.env.CRAWLER_MAX_PAGES ?? 25),
-  crawlerTimeoutMs: Number(process.env.CRAWLER_TIMEOUT_MS ?? 30000),
+  crawlerTimeoutMs: Number(process.env.CRAWLER_TIMEOUT_MS ?? 90000),
+  crawlerMaxAssetsPerPage: Number.isSafeInteger(configuredCrawlerMaxAssetsPerPage) && configuredCrawlerMaxAssetsPerPage >= 0
+    ? configuredCrawlerMaxAssetsPerPage === 0 ? Number.POSITIVE_INFINITY : Math.min(configuredCrawlerMaxAssetsPerPage, 100000)
+    : Number.POSITIVE_INFINITY,
+  crawlerResourceTimeoutMs: Number.isSafeInteger(crawlerResourceTimeout) && crawlerResourceTimeout > 0
+    ? Math.min(crawlerResourceTimeout, 1800000)
+    : 300000,
   crawlerSettleDelayMs: Number.isFinite(crawlerSettleDelay)
     ? Math.max(0, Math.min(crawlerSettleDelay, 10000))
     : 3000,
