@@ -6,7 +6,7 @@ import { PassThrough, Readable } from "node:stream";
 import { strToU8, Zip, ZipPassThrough } from "fflate";
 import { init as initializeModuleLexer, parse as parseModule } from "es-module-lexer";
 import { parse, serialize, type DefaultTreeAdapterMap } from "parse5";
-import type { CrawledPage, CrawlRun } from "@extractor/shared";
+import type { CrawlAsset, CrawlAssetReport, CrawledPage, CrawlRun } from "@extractor/shared";
 
 const MAX_TEXT_REWRITE_BYTES = 50 * 1024 * 1024;
 
@@ -95,6 +95,13 @@ function safeArtifactPath(artifactsPath: string, filePath: string | null): strin
 }
 
 type ArchiveEntry = { filePath: string } | { data: Uint8Array };
+type ArchivedAsset = Pick<CrawlAsset,
+  "id" | "url" | "canonicalUrl" | "finalUrl" | "filename" | "extension" | "category" | "mimeType" |
+  "httpStatus" | "contentEncoding" | "requestMethod" | "resourceType" | "initiatorType" |
+  "browserStatus" | "browserMimeType" | "browserContentLength" | "sizeBytes" | "width" | "height" |
+  "sourcePages" | "discoveryMethods" | "referenceCount" | "discoveredAt" | "lastAttemptedAt" |
+  "retryCount" | "downloadStatus" | "sha256" | "duplicateOfId" | "errorMessage"
+> & { path: string | null; available: boolean };
 
 function addFile(files: Map<string, ArchiveEntry>, archivePath: string, filePath: string | null): boolean {
   if (!filePath || !fs.existsSync(filePath) || !fs.lstatSync(filePath).isFile()) return false;
@@ -357,13 +364,77 @@ function rewriteHtml(
 export async function createCrawlArchive(
   run: CrawlRun,
   pages: CrawledPage[],
-  artifactsPath: string
+  artifactsPath: string,
+  assets: CrawlAsset[] = [],
+  assetReport: CrawlAssetReport | null = null
 ): Promise<Readable> {
   const files = new Map<string, ArchiveEntry>();
   const mappedAssetPaths = new Set<string>();
   const pagePaths = new Map<string, string>();
   const assetPaths = new Map<string, string>();
+  const inventoryByUrl = new Map<string, CrawlAsset>();
+  const archivedAssets: ArchivedAsset[] = [];
   const pageKeys = pages.map((page) => crawlPageKey(page.url));
+
+  for (const asset of assets) {
+    const aliases = [asset.url, asset.canonicalUrl, asset.finalUrl]
+      .filter((url): url is string => Boolean(url))
+      .map((url) => normalizedUrl(url, asset.url))
+      .filter((url): url is string => Boolean(url));
+    for (const alias of aliases) inventoryByUrl.set(alias, asset);
+
+    let archivePath: string | null = null;
+    const storagePath = asset.storagePath
+      ? safeArtifactPath(artifactsPath, path.resolve(artifactsPath, asset.storagePath))
+      : null;
+    const archiveUrl = normalizedUrl(asset.canonicalUrl || asset.url, asset.url);
+    if (asset.downloadStatus === "downloaded" && storagePath && archiveUrl) {
+      try {
+        const candidatePath = assetArchivePath(archiveUrl);
+        if (addFile(files, candidatePath, storagePath)) {
+          archivePath = candidatePath;
+          mappedAssetPaths.add(path.resolve(storagePath));
+          for (const alias of aliases) assetPaths.set(alias, archivePath);
+        }
+      } catch {
+        // The inventory remains in the manifest even when a URL cannot be represented in the archive.
+      }
+    }
+
+    archivedAssets.push({
+      id: asset.id,
+      url: asset.url,
+      canonicalUrl: asset.canonicalUrl,
+      finalUrl: asset.finalUrl,
+      filename: asset.filename,
+      extension: asset.extension,
+      path: archivePath,
+      available: archivePath !== null,
+      category: asset.category,
+      mimeType: asset.mimeType,
+      httpStatus: asset.httpStatus,
+      contentEncoding: asset.contentEncoding,
+      requestMethod: asset.requestMethod,
+      resourceType: asset.resourceType,
+      initiatorType: asset.initiatorType,
+      browserStatus: asset.browserStatus,
+      browserMimeType: asset.browserMimeType,
+      browserContentLength: asset.browserContentLength,
+      sizeBytes: asset.sizeBytes,
+      width: asset.width,
+      height: asset.height,
+      sourcePages: asset.sourcePages,
+      discoveryMethods: asset.discoveryMethods,
+      referenceCount: asset.referenceCount,
+      discoveredAt: asset.discoveredAt,
+      lastAttemptedAt: asset.lastAttemptedAt,
+      retryCount: asset.retryCount,
+      downloadStatus: asset.downloadStatus,
+      sha256: asset.sha256,
+      duplicateOfId: asset.duplicateOfId,
+      errorMessage: asset.errorMessage
+    });
+  }
 
   for (const page of pages) {
     const normalized = normalizedUrl(page.url, page.url);
@@ -382,7 +453,7 @@ export async function createCrawlArchive(
     const pageKey = pageKeys[index];
     for (const resourceUrl of page.assetUrls) {
       const normalized = normalizedUrl(resourceUrl, page.url);
-      if (!normalized || assetPaths.has(normalized)) continue;
+      if (!normalized || assetPaths.has(normalized) || inventoryByUrl.has(normalized)) continue;
       try {
         const source = crawlAssetPath(artifactsPath, run.id, pageKey, normalized);
         const archivePath = assetArchivePath(normalized);
@@ -434,10 +505,19 @@ export async function createCrawlArchive(
         url,
         path: assetPaths.get(normalizedUrl(url, page.url) ?? "") ?? null
       })),
-      resources: page.assetUrls.map((url) => ({
-        url,
-        path: assetPaths.get(normalizedUrl(url, page.url) ?? "") ?? null
-      }))
+      resources: page.assetUrls.map((url) => {
+        const resourceUrl = normalizedUrl(url, page.url) ?? "";
+        const archivedPath = assetPaths.get(resourceUrl) ?? null;
+        const asset = inventoryByUrl.get(resourceUrl);
+        return {
+          url,
+          path: archivedPath,
+          category: asset?.category ?? null,
+          downloadStatus: asset?.downloadStatus ?? (archivedPath ? "downloaded" : null),
+          sha256: asset?.sha256 ?? null,
+          errorMessage: asset?.errorMessage ?? null
+        };
+      })
     };
   });
 
@@ -503,6 +583,8 @@ export async function createCrawlArchive(
       pagesCrawled: run.pagesCrawled
     },
     pages: archivedPages,
+    assets: archivedAssets,
+    assetReport,
     unmappedAssets,
     limitations: [
       "Serve the extracted directory over HTTP; index.html is the crawl's starting page, including when it redirected.",

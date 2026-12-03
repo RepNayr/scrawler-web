@@ -291,6 +291,7 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
   const scriptUrl = "https://example.com/scripts/intro.js";
   const moduleUrl = "https://example.com/scripts/chunks/loader.js";
   const imageUrl = "https://example.com/images/hero.png";
+  const missingImageUrl = "https://example.com/images/missing.png";
   const mediaUrl = "https://media.example.net/audio/theme.mp3";
   const playlistUrl = "https://media.example.net/video/master.m3u8";
   const segmentUrl = "https://media.example.net/video/segment-001.ts";
@@ -298,11 +299,12 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
   const assetPath = crawlAssetPath(artifactsPath, run.id, pageKey, assetUrl);
   const scriptPath = crawlAssetPath(artifactsPath, run.id, pageKey, scriptUrl);
   const modulePath = crawlAssetPath(artifactsPath, run.id, pageKey, moduleUrl);
-  const imagePath = crawlAssetPath(artifactsPath, run.id, pageKey, imageUrl);
   const mediaPath = crawlAssetPath(artifactsPath, run.id, pageKey, mediaUrl);
   const playlistPath = crawlAssetPath(artifactsPath, run.id, pageKey, playlistUrl);
   const segmentPath = crawlAssetPath(artifactsPath, run.id, pageKey, segmentUrl);
+  const inventoryAssetPath = path.join(artifactsPath, "inventory", "hero-image.png");
   fs.mkdirSync(path.dirname(assetPath), { recursive: true });
+  fs.mkdirSync(path.dirname(inventoryAssetPath), { recursive: true });
   const settledHtml = '<!doctype html><title>Settled DOM</title><link rel="stylesheet" href="https://example.com/styles/site.css"><script src="/scripts/intro.js"></script><script>window.heroPath="/images/hero.png"</script><a href="/about/">About</a><a href="/about">About alias</a><img src=/images/hero.png data-lazy-src="/images/hero.png"><audio src="https://media.example.net/audio/theme.mp3"></audio><video src="https://media.example.net/video/master.m3u8"></video>';
   fs.writeFileSync(htmlPath, settledHtml);
   fs.writeFileSync(crawlSourcePath(artifactsPath, run.id, pageKey), settledHtml.replace("Settled DOM", "Original HTML source"));
@@ -310,7 +312,7 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
   fs.writeFileSync(assetPath, 'body { background-image: url(../images/hero.png); image-set: image-set("/images/hero.png" 1x); color: red }');
   fs.writeFileSync(scriptPath, 'import "/scripts/chunks/loader.js"; const textureUrl = "/images/hero.png"; window.introAnimationStarted = true;');
   fs.writeFileSync(modulePath, "window.loaderModuleLoaded = true;");
-  fs.writeFileSync(imagePath, "image fixture");
+  fs.writeFileSync(inventoryAssetPath, "asset inventory bytes");
   fs.writeFileSync(mediaPath, "audio fixture");
   fs.writeFileSync(playlistPath, "#EXTM3U\n#EXTINF:4,\nsegment-001.ts\n");
   fs.writeFileSync(segmentPath, "video fixture");
@@ -330,7 +332,7 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
     domSnapshotPath: htmlPath,
     stylesheetUrls: [assetUrl],
     scriptUrls: [],
-    assetUrls: [assetUrl, scriptUrl, moduleUrl, imageUrl, mediaUrl, playlistUrl, segmentUrl],
+    assetUrls: [assetUrl, scriptUrl, moduleUrl, imageUrl, missingImageUrl, mediaUrl, playlistUrl, segmentUrl],
     extractedCss: [],
     downloadedAssets: 7,
     crawledAt: "2026-12-02T00:00:00.000Z"
@@ -357,6 +359,39 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
     extractedCss: [],
     downloadedAssets: 0,
     crawledAt: "2026-12-02T00:00:01.000Z"
+  });
+  const imageAsset = database.registerCrawlAsset({
+    projectId: project.id,
+    runId: run.id,
+    url: imageUrl,
+    canonicalUrl: imageUrl,
+    category: "image",
+    filename: "hero.png",
+    extension: "png",
+    sourcePage: "https://example.com/",
+    discoveryMethod: "rendered-dom"
+  });
+  database.updateCrawlAsset(imageAsset.id, {
+    downloadStatus: "downloaded",
+    mimeType: "image/png",
+    sizeBytes: Buffer.byteLength("asset inventory bytes"),
+    storagePath: path.relative(artifactsPath, inventoryAssetPath).split(path.sep).join("/"),
+    sha256: createHash("sha256").update("asset inventory bytes").digest("hex")
+  });
+  const missingAsset = database.registerCrawlAsset({
+    projectId: project.id,
+    runId: run.id,
+    url: missingImageUrl,
+    canonicalUrl: missingImageUrl,
+    category: "image",
+    filename: "missing.png",
+    extension: "png",
+    sourcePage: "https://example.com/",
+    discoveryMethod: "rendered-dom"
+  });
+  database.updateCrawlAsset(missingAsset.id, {
+    downloadStatus: "failed",
+    errorMessage: "HTTP_404"
   });
   const server = buildServer(database, artifactsPath);
   const inProgress = await server.inject({ method: "GET", url: `/api/crawl-runs/${run.id}/archive.zip` });
@@ -387,12 +422,33 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
   assert.equal(strFromU8(contents["README.txt"]!).includes("authorized to archive"), true);
   const manifest = JSON.parse(strFromU8(contents["manifest.json"]!)) as {
     format: string;
-    pages: Array<{ resources: Array<{ path: string | null }> }>;
+    assetReport: { downloadedAssets: number; failedAssets: number };
+    assets: Array<{
+      url: string;
+      path: string | null;
+      available: boolean;
+      downloadStatus: string;
+      sha256: string | null;
+      errorMessage: string | null;
+    }>;
+    pages: Array<{ resources: Array<{ url: string; path: string | null; downloadStatus: string | null }> }>;
   };
   assert.equal(manifest.format, "scrawler-crawl-archive-v1");
+  assert.equal(manifest.assetReport.downloadedAssets, 1);
+  assert.equal(manifest.assetReport.failedAssets, 1);
+  const inventoryImage = manifest.assets.find((asset) => asset.url === imageUrl);
+  assert.equal(inventoryImage?.available, true);
+  assert.equal(inventoryImage?.downloadStatus, "downloaded");
+  assert.equal(inventoryImage?.sha256, createHash("sha256").update("asset inventory bytes").digest("hex"));
+  assert.equal(strFromU8(contents[inventoryImage!.path!]!), "asset inventory bytes");
+  const missingImage = manifest.assets.find((asset) => asset.url === missingImageUrl);
+  assert.equal(missingImage?.path, null);
+  assert.equal(missingImage?.errorMessage, "HTTP_404");
+  const missingResource = manifest.pages[0]?.resources.find((resource) => resource.url === missingImageUrl);
+  assert.equal(missingResource?.path, null);
+  assert.equal(missingResource?.downloadStatus, "failed");
   const archivedImage = manifest.pages[0]?.resources.find((resource) => resource.path?.endsWith("hero.png"))?.path;
   assert.equal(archivedImage, "assets/example.com/images/hero.png");
-  assert.equal(strFromU8(contents[archivedImage!]!), "image fixture");
   const archivedMedia = manifest.pages[0]?.resources.find((resource) => resource.path?.endsWith("theme.mp3"))?.path;
   assert.equal(archivedMedia, "assets/media.example.net/audio/theme.mp3");
   assert.equal(strFromU8(contents[archivedMedia!]!), "audio fixture");

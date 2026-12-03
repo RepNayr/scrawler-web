@@ -260,7 +260,13 @@ export function buildServer(database = new Database(config.databasePath), artifa
     if (run.status === "pending" || run.status === "running") {
       return reply.code(409).send({ error: { code: "RUN_IN_PROGRESS", message: "Wait for the crawl to finish before exporting its archive" } });
     }
-    const archive = await createCrawlArchive(run, database.listCrawledPages(run.id), artifactsPath);
+    const archive = await createCrawlArchive(
+      run,
+      database.listCrawledPages(run.id),
+      artifactsPath,
+      database.listCrawlAssets(run.id),
+      database.getCrawlAssetReport(run.id)
+    );
     reply
       .header("Content-Type", "application/zip")
       .header("Content-Disposition", `attachment; filename="scrawler-crawl-${run.id}.zip"`);
