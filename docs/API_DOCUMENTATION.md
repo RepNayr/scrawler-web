@@ -38,7 +38,7 @@ Asset discovery combines original HTML, the settled DOM, computed and accessible
 
 `GET /api/crawl-runs/:id/assets`
 
-Returns paginated asset records, a run-wide completeness report, and pagination metadata. Optional query parameters: `category` (`image`, `font`, `stylesheet`, `script`, `media`, `data`, `model`, `document`, `other`, `unknown`), `status` (`pending`, `downloaded`, `failed`, `skipped`, `blocked`), `limit` (default 100, maximum 250), and `offset` (default 0, maximum 1,000,000). `pagination.total` counts records matching the filters; `report` always summarizes the entire crawl. Local storage paths are not returned.
+Returns paginated asset records, a run-wide completeness report, and pagination metadata. Records include available source-page/discovery-method and metadata fields. Optional query parameters: `category` (`image`, `font`, `stylesheet`, `script`, `media`, `data`, `model`, `document`, `other`, `unknown`), `status` (`pending`, `downloaded`, `failed`, `skipped`, `blocked`), `limit` (default 100, maximum 250), and `offset` (default 0, maximum 1,000,000). `pagination.total` counts records matching the filters; `report` always summarizes the entire crawl. Local storage and archive paths are not returned. MIME/source-page filtering, sorting, asset detail routes, and download retry routes are not implemented.
 
 `POST /api/crawl-runs/:id/cancel`
 

@@ -1,20 +1,23 @@
 # Security Model
 
-## Implemented
+## Implemented controls
 
-- HTTP/HTTPS-only project target validation
-- Server-side URL parsing
-- Input length validation
-- Local API binding by default
-- CORS origin configuration
-- No secret storage in source
+- Project targets and asset URLs are restricted to HTTP(S); URL credentials are rejected.
+- `assertPublicHttpUrl` resolves hostnames and rejects private, loopback, link-local, and selected special-use IPv4/IPv6 ranges.
+- Playwright routes browser requests through the same public-URL guard; top-level page navigation remains same-origin.
+- Asset downloads use manual redirects, revalidate each redirect target, cap redirect count, apply timeouts and byte limits, and stream to disk.
+- Crawl interactions use a bounded allowlist-like semantic/label predicate and exclude form controls and destructive/action terms.
+- API defaults to loopback binding; CORS origin is configurable.
+- AI credentials remain server-side; external sharing requires explicit per-task opt-in.
+- Studio file operations reject path traversal and restrict operations to supported files under the reconstruction output.
 
-## Required before crawling
+## Limitations requiring follow-up
 
-- Robots and access-policy checks
-- Public-network/SSRF destination enforcement
-- Redirect revalidation
-- Browser isolation
-- Concurrency and timeout budgets
-- Download restrictions
-- Secret-safe error handling
+- Native `fetch` for `robots.txt` and sitemap resources follows redirects automatically after validating only the initial URL; redirect destinations are not explicitly revalidated. Do not describe redirect protection as complete until corrected and tested.
+- DNS is checked before a network connection, but the resolved address is not pinned to the subsequent Node/Chromium connection; DNS rebinding cannot be ruled out.
+- The crawler executes the target page's normal JavaScript in an isolated browser context. Requests are routed through URL validation, but browser execution is not equivalent to a hardened remote sandbox.
+- No multi-user authentication/RBAC boundary exists; assume local single-user operation.
+- Asset filtering/display is not a security sandbox for remote content; extracted JavaScript is not run in the Scrawler UI, and HTML previews are not implemented.
+- Robots/sitemap handling remains basic. Authentication, access controls, paywalls, DRM, and CAPTCHA are not bypassed.
+
+See [KNOWN_LIMITATIONS.md](./KNOWN_LIMITATIONS.md) for extraction and deployment constraints.

@@ -2,20 +2,13 @@
 
 Scrawler is a TypeScript monorepo for building a controlled website frontend extraction and reconstruction workspace.
 
-## Phase 1 status
+## Current status
 
-Phase 1 provides the application foundation:
+Scrawler has working local project management, Playwright crawling, persisted crawl/page/asset records, bounded multi-source asset discovery, streamed downloads, ZIP export with an asset manifest, evidence-backed analysis, generic React/Vite reconstruction, Studio operations, local Git helpers, and an optional AI task adapter.
 
-- React/Vite dark developer workspace
-- Fastify REST API
-- Local SQLite persistence using Node `node:sqlite`
-- Project creation, listing, lookup, and deletion
-- URL and protocol validation
-- Health endpoint
-- Responsive dashboard and navigation
-- TypeScript monorepo structure
+The asset inventory API supports run-level listing, category/status filtering, pagination, and an aggregate report. The current web UI shows a basic inventory panel for the selected crawl; it is not yet the dedicated Assets tab/page from the design specification. The graphite monochrome redesign and full responsive shell are also still in progress. See [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) and [docs/IMPLEMENTATION_ROADMAP.md](docs/IMPLEMENTATION_ROADMAP.md).
 
-Extraction, crawling, reconstruction, AI, and enterprise features are intentionally not marked as implemented until they have real behavior and tests.
+Asset extraction is bounded and cannot guarantee a complete offline mirror of arbitrary websites. Review [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) before relying on archive completeness.
 
 ## Requirements
 
@@ -49,4 +42,4 @@ Local SQLite data is stored at `apps/api/data/scrawler.db` by default. Set `DATA
 
 ## Security
 
-Only HTTP and HTTPS URLs are accepted during project creation. This foundation does not crawl websites. Later browser automation will enforce private-network, redirect, timeout, concurrency, robots, and rate-limit safeguards.
+Only public HTTP(S) targets are intended for crawling. URL checks, browser request routing, and manual asset redirect validation are implemented, but robots/sitemap redirect validation and DNS-to-connection pinning remain limitations. See [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md).

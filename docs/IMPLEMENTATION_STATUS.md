@@ -1,77 +1,52 @@
 # Implementation Status
 
-Last updated: 2026-12-01
+Last audited: 2026-12-03
+Branch: `main`
 
-## Completed
+## Summary
 
-- Empty repository inspected
-- Monorepo foundation created
-- React/Vite frontend created
-- Fastify API created
-- Local SQLite schema and repository created
-- Project CRUD foundation created
-- Health endpoint created
-- Responsive dark workspace created
-- Required project documentation initialized
-- TypeScript shared contracts created
-- API integration tests created
-- Production frontend and API builds verified
+The existing Scrawler application is preserved. Phases 2–5 added a persisted asset inventory, multi-source discovery, ZIP manifest integration, and a run-level inventory API. Commit `c8d3451` added an initial inventory panel, but it does not complete the master prompt's Phase 6 design foundation or the Assets page specified for Phase 8. The overall UI redesign and final regression phases remain incomplete.
 
-## In progress
+## Phase and capability status
 
-- Supported local implementation completed; external infrastructure remains optional
+- **Phase 1 — Audit:** initial repository audit completed; this document records the final audit findings.
+- **Phase 2 — Backend Asset Foundation:** persisted SQLite asset records, source-page and discovery-method tracking, URL/hash identity, MIME/extension categories, image dimensions for selected formats, download statuses, retries, cancellation signaling, byte/count/time limits, and aggregate reports are implemented.
+- **Phase 3 — Discovery Improvements:** source/rendered HTML, DOM, CSS/CSSOM, JavaScript references, browser request/response observations, Performance entries, scrolling, and bounded semantic interaction discovery are implemented. Discovery remains bounded and is not guaranteed complete.
+- **Phase 4 — Archive Improvements:** archived page/resource paths are rewritten; the ZIP includes downloaded assets, a manifest, README, screenshots, and failed/unavailable asset records. ZIP streaming and root-homepage handling are implemented.
+- **Phase 5 — API and Shared Types:** shared asset types and `GET /api/crawl-runs/:id/assets` provide run-level records, category/status filters, pagination, and a run-wide report without local storage paths.
+- **Phase 6 — Design Foundation:** **not complete**. The phase-6 UI commit added a panel, not the graphite design system specified in the master prompt.
+- **Phase 7 — Application Shell:** **not complete**.
+- **Phase 8 — Page Redesign:** **partial**. Asset data is shown inline on the project page; no project tabs or dedicated Assets page are present. Other pages are not redesigned to the master prompt.
+- **Phase 9 — Interaction/Responsive Refinement:** **partial**. Existing responsive CSS and basic inline states exist; required dialogs, drawers, toasts, skeletons, and responsive page workflows remain.
+- **Phase 10 — Regression Testing:** **partial**. The configured API suite passes, but browser integration, frontend, and complete workflow coverage are absent.
+- **Phase 11 — Documentation:** **partial**. Core project records are being synchronized in this audit; future implementation phases must keep them current.
 
-## Blocked / not implemented
+## Existing capabilities preserved
 
-- External PostgreSQL/Redis/object storage infrastructure
-- Historical crawl comparison
-- Responsive and browser comparison coverage
-- Reconstruction engine
-- Studio editing
-- Validation
-- AI providers
-- Git integration
-- Enterprise features
-- Reconstruction
-- Studio editing
-- Validation
-- AI
-- Git integration
-- Enterprise features
+Project CRUD, SQLite persistence, Playwright crawling, crawl configuration/cancellation, public-URL checks, page capture, ZIP downloads, crawl history, evidence-backed analysis, generic React/Vite reconstruction, Studio file/checkpoint/build/validation operations, local Git operations, and optional AI task configuration remain in the application. This audit did not modify application code or user data.
 
-## Verification
+## Known gaps
 
-- `npm run typecheck` passes.
-- `npm run test` passes with 3 tests.
-- `npm run build` passes for shared package, API, and web app.
-- `npm run lint` passes.
-- `npm run test` passes with 4 API tests.
-- `npm run build` passes for shared package, API, and web app.
-- Playwright Phase 2 package and private-network guards are implemented.
-- Chromium full executable launch verified with Playwright.
-- Live public crawl verified against `https://example.com/`: HTTP 200, 1 page, screenshot and DOM snapshot persisted.
-- SQLite crawl-run/page migrations verified, including DOM and resource metadata columns.
-- Robots.txt parsing, sitemap discovery, inline/computed CSS extraction, and bounded same-origin image asset downloading implemented.
-- Live extraction smoke verified CSS metadata and persisted crawl artifacts.
-- Evidence-backed analysis reports, framework markers, design tokens, component counts, and evidence persistence implemented.
-- Live Phase 3 smoke generated and persisted a report for `https://example.com/`.
-- React/Vite reconstruction generation and build execution implemented.
-- Live reconstruction smoke completed successfully; generated project and `dist` output verified.
-- Reconstruction Studio file listing/editing/checkpoints/restore/build APIs implemented and smoke-tested.
-- Validation runs, issue history, score calculation, build checks, HTML landmark checks, and image-alt static checks implemented.
-- Live validation smoke completed with score 97/100 and persisted issue evidence.
-- Optional AI provider adapter, server-side secret handling, explicit sharing opt-in, project token budget, and task history implemented.
-- Live AI status verified as disabled until `AI_PROVIDER`, API key, base URL, and model are configured.
-- Live platform status, project search, JSON export/import, notifications, history, and unread counts implemented.
-- Local Git init/status, reconstruction preview metadata, local backup, and truthful local-no-auth/RBAC capability status implemented.
-- Live preview metadata and responsive viewport presets implemented.
-- Local Git init/initial commit and parent-repository isolation boundary smoke-tested.
-- Development servers respond on `http://localhost:5173` and `http://127.0.0.1:8787/api/health`.
-- Dependency installation completed; npm reported 6 audit findings requiring later review.
+- The asset inventory is not a Project Detail tab and cannot be navigated to independently of a selected crawl run.
+- Asset UI only filters category/status and paginates. It does not sort, filter MIME/source page, expand rows, preview supported assets, or show a detail drawer.
+- The completeness summary does not expose all per-status counts, metadata coverage, inaccessible stylesheets, or per-page exploration-limit state.
+- The UI still uses blue accents/gradients and a decorative logo mark; global search, project picker, account button, and a “Live” control conflict with the specified shell. Some are inert or do not present useful results.
+- Main navigation includes Activity/History/Settings rather than the specified Overview/Projects/AI Configuration set; Activity is a disclosed placeholder.
+- Content-hash duplicates are identified after download but are still separately stored and archived. Unknown types are recorded but marked skipped; data/blob URLs are not represented in the inventory.
+- Metadata extraction is limited (for example, dimensions for selected image formats; no persisted media duration). Archive paths are generated for ZIP output but are not persisted to the asset records.
+- Native robots/sitemap fetches validate the initial URL but follow redirects without revalidating the redirect destination.
+- There are no frontend component/E2E tests or end-to-end crawler tests against a controlled fixture.
 
-## Next tasks
+## Verification run for this audit
 
-1. Finish Chromium installation.
-2. Run a controlled crawl against an explicitly authorized local fixture.
-3. Verify screenshots and crawl-result persistence.
-4. Add the remaining Phase 2 HTML, CSS, JavaScript, and asset extraction details.
+Executed on 2026-12-03:
+
+- `npm.cmd test` — **passed**, 21 API tests, 0 failures.
+- `npm.cmd run typecheck` — **passed** for shared, API, and web workspaces.
+- `npm.cmd run build` — **passed** for shared, API, and web workspaces.
+
+No lint command or full manual project/crawl/analysis/reconstruction/AI workflow was run for this audit. Earlier browser inspection covered the inventory empty state; viewport checks at 375px and 1280px found no horizontal overflow after the phase-6 mobile adjustment. A populated inventory UI was not visually verified.
+
+## Next actionable work
+
+See [IMPLEMENTATION_ROADMAP.md](./IMPLEMENTATION_ROADMAP.md). Highest priority is completing the design foundation and application shell before continuing the page redesign, while preserving all working backend workflows.
