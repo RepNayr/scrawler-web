@@ -36,6 +36,10 @@ Each page result includes `crawlError` (`null` on success); failed page records 
 
 Asset discovery combines original HTML, the settled DOM, computed and accessible stylesheet rules, JavaScript modules, browser network observations, and Performance API entries. Same-origin semantic controls are explored conservatively to reveal lazy content; discovery is bounded by scroll, interaction, time, and asset-count limits. Per-page `discoveryLimitsReached` reports when a configured limit prevented further discovery. Interaction exploration can be disabled with `CRAWLER_INTERACTION_DISCOVERY=false`; its defaults are five interactions, eight scroll steps, ten seconds total, and five seconds for interaction work.
 
+`GET /api/crawl-runs/:id/assets`
+
+Returns paginated asset records, a run-wide completeness report, and pagination metadata. Optional query parameters: `category` (`image`, `font`, `stylesheet`, `script`, `media`, `data`, `model`, `document`, `other`, `unknown`), `status` (`pending`, `downloaded`, `failed`, `skipped`, `blocked`), `limit` (default 100, maximum 250), and `offset` (default 0, maximum 1,000,000). `pagination.total` counts records matching the filters; `report` always summarizes the entire crawl. Local storage paths are not returned.
+
 `POST /api/crawl-runs/:id/cancel`
 
 `GET /api/crawl-runs/:id/archive.zip`

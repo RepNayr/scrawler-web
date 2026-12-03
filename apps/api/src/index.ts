@@ -2,7 +2,13 @@ import Fastify from "fastify";
 import cors from "@fastify/cors";
 import { config } from "./config.js";
 import { Database } from "./database.js";
-import type { CreateProjectInput } from "@extractor/shared";
+import type {
+  AssetCategory,
+  AssetDownloadStatus,
+  CreateProjectInput,
+  CrawlAsset,
+  CrawlAssetListResult
+} from "@extractor/shared";
 import { Crawler } from "./crawler.js";
 import { assertPublicHttpUrl } from "./url-safety.js";
 import { analyzeCrawl } from "./intelligence.js";
@@ -13,6 +19,30 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { OpenAiCompatibleAdapter } from "./ai.js";
 import { createCrawlArchive } from "./crawl-archive.js";
+
+const assetCategories: AssetCategory[] = [
+  "image", "font", "stylesheet", "script", "media", "data", "model", "document", "other", "unknown"
+];
+const assetStatuses: AssetDownloadStatus[] = ["pending", "downloaded", "failed", "skipped", "blocked"];
+
+function isAssetCategory(value: string): value is AssetCategory {
+  return assetCategories.includes(value as AssetCategory);
+}
+
+function isAssetStatus(value: string): value is AssetDownloadStatus {
+  return assetStatuses.includes(value as AssetDownloadStatus);
+}
+
+function parseBoundedInteger(value: string | undefined, fallback: number, max: number): number | null {
+  if (value === undefined) return fallback;
+  if (!/^(0|[1-9]\d*)$/.test(value)) return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed <= max ? parsed : null;
+}
+
+function toCrawlAssetSummary({ archivePath: _archivePath, storagePath: _storagePath, ...asset }: CrawlAsset) {
+  return asset;
+}
 
 function resolveStudioFile(outputPath: string, requestedPath: string): string | null {
   if (!requestedPath || requestedPath.includes("\0")) return null;
@@ -250,6 +280,48 @@ export function buildServer(database = new Database(config.databasePath), artifa
       return reply.code(404).send({ error: { code: "CRAWL_RUN_NOT_FOUND", message: "Crawl run not found" } });
     }
     return { run, pages: database.listCrawledPages(run.id) };
+  });
+
+  app.get<{
+    Params: { id: string };
+    Querystring: { category?: string; limit?: string; offset?: string; status?: string };
+  }>("/api/crawl-runs/:id/assets", async (request, reply) => {
+    const run = database.getCrawlRun(request.params.id);
+    if (!run) {
+      return reply.code(404).send({ error: { code: "CRAWL_RUN_NOT_FOUND", message: "Crawl run not found" } });
+    }
+
+    const limit = parseBoundedInteger(request.query.limit, 100, 250);
+    if (limit === null || limit < 1) {
+      return reply.code(400).send({ error: { code: "INVALID_ASSET_LIMIT", message: "Limit must be an integer from 1 to 250" } });
+    }
+    const offset = parseBoundedInteger(request.query.offset, 0, 1_000_000);
+    if (offset === null) {
+      return reply.code(400).send({ error: { code: "INVALID_ASSET_OFFSET", message: "Offset must be an integer from 0 to 1000000" } });
+    }
+    if (request.query.category !== undefined && !isAssetCategory(request.query.category)) {
+      return reply.code(400).send({ error: { code: "INVALID_ASSET_CATEGORY", message: "Unknown asset category" } });
+    }
+    if (request.query.status !== undefined && !isAssetStatus(request.query.status)) {
+      return reply.code(400).send({ error: { code: "INVALID_ASSET_STATUS", message: "Unknown asset download status" } });
+    }
+
+    const filters = {
+      limit,
+      offset,
+      ...(request.query.category ? { category: request.query.category } : {}),
+      ...(request.query.status ? { status: request.query.status } : {})
+    };
+    const result: CrawlAssetListResult = {
+      assets: database.listCrawlAssets(run.id, filters).map(toCrawlAssetSummary),
+      report: database.getCrawlAssetReport(run.id),
+      pagination: {
+        limit,
+        offset,
+        total: database.countCrawlAssets(run.id, filters)
+      }
+    };
+    return result;
   });
 
   app.get<{ Params: { id: string } }>("/api/crawl-runs/:id/archive.zip", async (request, reply) => {

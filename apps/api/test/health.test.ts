@@ -138,6 +138,94 @@ test("asset records deduplicate references and report persisted download outcome
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
+test("crawl asset API filters and paginates results while returning run-wide report", async () => {
+  const { database, server, directory } = createTestServer();
+  const project = database.createProject({ name: "Asset API", targetUrl: "https://example.com/" });
+  const run = database.createCrawlRun(project.id, 1, 0);
+  const createAsset = (input: {
+    name: string;
+    category: "image" | "stylesheet";
+    status: "downloaded" | "failed" | "pending";
+  }) => {
+    const url = `https://cdn.example.com/${input.name}`;
+    const asset = database.registerCrawlAsset({
+      projectId: project.id,
+      runId: run.id,
+      url,
+      canonicalUrl: url,
+      category: input.category,
+      filename: input.name,
+      extension: input.name.split(".").pop() ?? null,
+      sourcePage: "https://example.com/",
+      discoveryMethod: "test"
+    });
+    database.updateCrawlAsset(asset.id, {
+      downloadStatus: input.status,
+      ...(input.status === "downloaded" ? {
+        mimeType: "image/png",
+        sizeBytes: 4,
+        sha256: "abcd",
+        storagePath: "test-assets/image.png"
+      } : {}),
+      ...(input.status === "failed" ? { errorMessage: "HTTP_404" } : {})
+    });
+    return asset;
+  };
+  createAsset({ name: "hero.png", category: "image", status: "downloaded" });
+  createAsset({ name: "missing.png", category: "image", status: "failed" });
+  createAsset({ name: "site.css", category: "stylesheet", status: "pending" });
+
+  const filtered = await server.inject({
+    method: "GET",
+    url: `/api/crawl-runs/${run.id}/assets?category=image&status=failed&limit=1`
+  });
+  assert.equal(filtered.statusCode, 200);
+  assert.deepEqual(filtered.json().pagination, { limit: 1, offset: 0, total: 1 });
+  assert.equal(filtered.json().assets[0].errorMessage, "HTTP_404");
+  assert.equal("storagePath" in filtered.json().assets[0], false);
+  assert.equal(filtered.json().report.discoveredAssets, 3);
+  assert.equal(filtered.json().report.downloadedAssets, 1);
+  assert.equal(filtered.json().report.failedAssets, 1);
+  assert.equal(filtered.json().report.pendingAssets, 1);
+
+  const secondPage = await server.inject({
+    method: "GET",
+    url: `/api/crawl-runs/${run.id}/assets?limit=1&offset=1`
+  });
+  assert.equal(secondPage.statusCode, 200);
+  assert.equal(secondPage.json().pagination.total, 3);
+  assert.equal(secondPage.json().assets.length, 1);
+
+  const invalidFilter = await server.inject({
+    method: "GET",
+    url: `/api/crawl-runs/${run.id}/assets?status=deleted`
+  });
+  assert.equal(invalidFilter.statusCode, 400);
+  assert.equal(invalidFilter.json().error.code, "INVALID_ASSET_STATUS");
+
+  const invalidCategory = await server.inject({
+    method: "GET",
+    url: `/api/crawl-runs/${run.id}/assets?category=unclassified`
+  });
+  assert.equal(invalidCategory.statusCode, 400);
+  assert.equal(invalidCategory.json().error.code, "INVALID_ASSET_CATEGORY");
+
+  const invalidLimit = await server.inject({
+    method: "GET",
+    url: `/api/crawl-runs/${run.id}/assets?limit=0`
+  });
+  assert.equal(invalidLimit.statusCode, 400);
+  assert.equal(invalidLimit.json().error.code, "INVALID_ASSET_LIMIT");
+
+  const missingRun = await server.inject({
+    method: "GET",
+    url: "/api/crawl-runs/missing/assets"
+  });
+  assert.equal(missingRun.statusCode, 404);
+  await server.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
 test("asset normalization, type recognition, image metadata, and file hashing are bounded and factual", async () => {
   assert.equal(normalizeAssetUrl("../hero.png#section", "https://example.com/assets/"), "https://example.com/hero.png");
   assert.equal(normalizeAssetUrl("data:image/png;base64,abc"), null);

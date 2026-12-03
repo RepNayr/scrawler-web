@@ -1,8 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { AiTask, AnalysisReport, CreateProjectInput, CrawlAsset, CrawlAssetReport, CrawledPage, CrawlRun, EvidenceRecord, Notification, PlatformStatus, Project, ReconstructionRun, ValidationRun } from "@extractor/shared";
+import type { AiTask, AnalysisReport, AssetCategory, AssetDownloadStatus, CreateProjectInput, CrawlAsset, CrawlAssetReport, CrawledPage, CrawlRun, EvidenceRecord, Notification, PlatformStatus, Project, ReconstructionRun, ValidationRun } from "@extractor/shared";
 import { randomUUID } from "node:crypto";
+
+interface CrawlAssetFilters {
+  category?: AssetCategory;
+  status?: AssetDownloadStatus;
+  limit?: number;
+  offset?: number;
+}
 
 export class Database {
   private readonly db: DatabaseSync;
@@ -460,9 +467,40 @@ export class Database {
     return next;
   }
 
-  listCrawlAssets(runId: string): CrawlAsset[] {
-    return this.db.prepare("SELECT * FROM crawl_assets WHERE run_id = ? ORDER BY discovered_at, rowid")
-      .all(runId).map((row) => this.toCrawlAsset(row));
+  listCrawlAssets(runId: string, filters: CrawlAssetFilters = {}): CrawlAsset[] {
+    const { where, parameters } = this.crawlAssetWhere(runId, filters);
+    let query = `SELECT * FROM crawl_assets WHERE ${where} ORDER BY discovered_at, rowid`;
+    if (filters.limit !== undefined) {
+      query += " LIMIT ? OFFSET ?";
+      parameters.push(filters.limit, filters.offset ?? 0);
+    } else if (filters.offset !== undefined) {
+      query += " LIMIT -1 OFFSET ?";
+      parameters.push(filters.offset);
+    }
+    return this.db.prepare(query).all(...parameters).map((row) => this.toCrawlAsset(row));
+  }
+
+  countCrawlAssets(runId: string, filters: Pick<CrawlAssetFilters, "category" | "status"> = {}): number {
+    const { where, parameters } = this.crawlAssetWhere(runId, filters);
+    const row = this.db.prepare(`SELECT COUNT(*) AS count FROM crawl_assets WHERE ${where}`).get(...parameters);
+    return Number(row?.count ?? 0);
+  }
+
+  private crawlAssetWhere(
+    runId: string,
+    filters: Pick<CrawlAssetFilters, "category" | "status">
+  ): { where: string; parameters: Array<string | number> } {
+    const clauses = ["run_id = ?"];
+    const parameters: Array<string | number> = [runId];
+    if (filters.category) {
+      clauses.push("category = ?");
+      parameters.push(filters.category);
+    }
+    if (filters.status) {
+      clauses.push("download_status = ?");
+      parameters.push(filters.status);
+    }
+    return { where: clauses.join(" AND "), parameters };
   }
 
   getCrawlAssetReport(runId: string): CrawlAssetReport {

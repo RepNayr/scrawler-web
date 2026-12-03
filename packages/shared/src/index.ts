@@ -114,6 +114,25 @@ export interface CrawlAssetReport {
   byCategory: Record<AssetCategory, number>;
 }
 
+export type CrawlAssetSummary = Omit<CrawlAsset, "archivePath" | "storagePath">;
+
+export interface CrawlAssetFilters {
+  category?: AssetCategory;
+  status?: AssetDownloadStatus;
+  limit?: number;
+  offset?: number;
+}
+
+export interface CrawlAssetListResult {
+  assets: CrawlAssetSummary[];
+  report: CrawlAssetReport;
+  pagination: {
+    limit: number;
+    offset: number;
+    total: number;
+  };
+}
+
 export interface EvidenceRecord {
   id: string;
   reportId: string;

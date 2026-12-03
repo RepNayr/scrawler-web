@@ -1,4 +1,4 @@
-import type { AiProviderStatus, AiTask, AnalysisReport, CrawledPage, CrawlRun, LocalAuthStatus, Notification, PlatformStatus, Project, ReconstructionRun, StudioCheckpoint, StudioFile, ValidationRun } from "@extractor/shared";
+import type { AiProviderStatus, AiTask, AnalysisReport, CrawledPage, CrawlAssetFilters, CrawlAssetListResult, CrawlRun, LocalAuthStatus, Notification, PlatformStatus, Project, ReconstructionRun, StudioCheckpoint, StudioFile, ValidationRun } from "@extractor/shared";
 
 export async function getProjects(): Promise<Project[]> {
   const response = await fetch("/api/projects");
@@ -50,6 +50,22 @@ export async function getCrawlRun(id: string): Promise<{ run: CrawlRun; pages: C
   const response = await fetch(`/api/crawl-runs/${id}`);
   if (!response.ok) throw new Error("Could not load crawl run");
   return await response.json() as { run: CrawlRun; pages: CrawledPage[] };
+}
+
+export async function getCrawlAssets(id: string, filters: CrawlAssetFilters = {}): Promise<CrawlAssetListResult> {
+  const query = new URLSearchParams();
+  if (filters.category) query.set("category", filters.category);
+  if (filters.status) query.set("status", filters.status);
+  if (filters.limit !== undefined) query.set("limit", String(filters.limit));
+  if (filters.offset !== undefined) query.set("offset", String(filters.offset));
+  const suffix = query.size > 0 ? `?${query.toString()}` : "";
+  const response = await fetch(`/api/crawl-runs/${encodeURIComponent(id)}/assets${suffix}`);
+  const data = await response.json() as CrawlAssetListResult | { error?: { message?: string } };
+  if (!response.ok) {
+    const message = "error" in data ? data.error?.message : undefined;
+    throw new Error(message ?? "Could not load crawl assets");
+  }
+  return data as CrawlAssetListResult;
 }
 
 export async function fetchCrawlArchive(id: string): Promise<Response> {
