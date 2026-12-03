@@ -17,7 +17,7 @@ import {
   Sparkles,
   Trash2
 } from "lucide-react";
-import type { AiProviderStatus, AiTask, AnalysisReport, CrawledPage, CrawlRun, LocalAuthStatus, Notification, PlatformStatus, Project, ReconstructionRun, StudioCheckpoint, StudioFile, ValidationRun } from "@extractor/shared";
+import type { AiProviderStatus, AiTask, AnalysisReport, AssetCategory, AssetDownloadStatus, CrawledPage, CrawlRun, LocalAuthStatus, Notification, PlatformStatus, Project, ReconstructionRun, StudioCheckpoint, StudioFile, ValidationRun } from "@extractor/shared";
 import {
   buildStudio,
   cancelCrawl,
@@ -38,6 +38,7 @@ import {
   getAiTasks,
   getCheckpoints,
   getCrawlRun,
+  getCrawlAssets,
   getCrawlRuns,
   fetchCrawlArchive,
   getProject,
@@ -288,6 +289,169 @@ function NewProject() {
         </div>
       </form>
     </div>
+  );
+}
+
+function formatAssetBytes(value: number): string {
+  if (value < 1024) return `${value} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let size = value;
+  let unitIndex = -1;
+  do {
+    size /= 1024;
+    unitIndex++;
+  } while (size >= 1024 && unitIndex < units.length - 1);
+  return `${size.toFixed(size < 10 ? 1 : 0)} ${units[unitIndex]}`;
+}
+
+function AssetInventory({ runId, runStatus }: { runId: string; runStatus: CrawlRun["status"] }) {
+  const pageSize = 25;
+  const [category, setCategory] = useState<AssetCategory | "all">("all");
+  const [status, setStatus] = useState<AssetDownloadStatus | "all">("all");
+  const [page, setPage] = useState(0);
+  const [result, setResult] = useState<Awaited<ReturnType<typeof getCrawlAssets>> | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    let loadedOnce = false;
+    const load = async () => {
+      if (!loadedOnce) {
+        setLoading(true);
+        setResult(null);
+      }
+      try {
+        const inventory = await getCrawlAssets(runId, {
+          limit: pageSize,
+          offset: page * pageSize,
+          ...(category === "all" ? {} : { category }),
+          ...(status === "all" ? {} : { status })
+        });
+        if (active) {
+          setResult(inventory);
+          setError("");
+        }
+      } catch (requestError) {
+        if (active) setError(requestError instanceof Error ? requestError.message : "Could not load asset inventory");
+      } finally {
+        if (active) {
+          loadedOnce = true;
+          setLoading(false);
+        }
+      }
+    };
+    void load();
+    const timer = runStatus === "pending" || runStatus === "running"
+      ? window.setInterval(() => { void load(); }, 2000)
+      : null;
+    return () => {
+      active = false;
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [runId, runStatus, category, status, page]);
+
+  const report = result?.report;
+  const totalPages = Math.max(1, Math.ceil((result?.pagination.total ?? 0) / pageSize));
+  const uncaptured = report
+    ? report.failedAssets + report.skippedAssets + report.blockedAssets + report.pendingAssets
+    : 0;
+
+  return (
+    <section className="panel asset-inventory" aria-labelledby="asset-inventory-title" aria-busy={loading}>
+      <div className="panel-heading asset-inventory-heading">
+        <div>
+          <h2 id="asset-inventory-title">Asset inventory</h2>
+          <small>{report ? `${report.discoveredAssets.toLocaleString()} discovered` : "Images, media, scripts, stylesheets, and more"}</small>
+        </div>
+        <div className="asset-filters">
+          <label>
+            <span className="visually-hidden">Filter by category</span>
+            <select value={category} onChange={(event) => {
+              setCategory(event.target.value as AssetCategory | "all");
+              setPage(0);
+            }}>
+              <option value="all">All categories</option>
+              <option value="image">Images</option>
+              <option value="font">Fonts</option>
+              <option value="stylesheet">Stylesheets</option>
+              <option value="script">Scripts</option>
+              <option value="media">Media</option>
+              <option value="data">Data</option>
+              <option value="model">3D models</option>
+              <option value="document">Documents</option>
+              <option value="other">Other</option>
+              <option value="unknown">Unknown</option>
+            </select>
+          </label>
+          <label>
+            <span className="visually-hidden">Filter by download status</span>
+            <select value={status} onChange={(event) => {
+              setStatus(event.target.value as AssetDownloadStatus | "all");
+              setPage(0);
+            }}>
+              <option value="all">All statuses</option>
+              <option value="downloaded">Downloaded</option>
+              <option value="failed">Failed</option>
+              <option value="skipped">Skipped</option>
+              <option value="blocked">Blocked</option>
+              <option value="pending">Pending</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      {error && <div className="notice error asset-error">{error}</div>}
+      {report && (
+        <div className="asset-summary">
+          <article><span>Captured</span><strong>{report.downloadedAssets.toLocaleString()}</strong></article>
+          <article><span>Not captured</span><strong className={uncaptured > 0 ? "asset-warning" : ""}>{uncaptured.toLocaleString()}</strong></article>
+          <article><span>Downloaded size</span><strong>{formatAssetBytes(report.totalDownloadedBytes)}</strong></article>
+          <article><span>Duplicate content</span><strong>{report.duplicateContentAssets.toLocaleString()}</strong></article>
+        </div>
+      )}
+      {loading && !result ? (
+        <div className="empty-row">Loading asset inventory…</div>
+      ) : result && result.assets.length > 0 ? (
+        <div className="asset-list">
+          {result.assets.map((asset) => (
+            <article key={asset.id} className="asset-row">
+              <span className={`asset-kind ${asset.category}`} aria-hidden="true">{asset.category.slice(0, 3)}</span>
+              <div className="asset-main">
+                <strong title={asset.filename ?? asset.url}>{asset.filename ?? asset.url}</strong>
+                <a href={asset.url} target="_blank" rel="noreferrer" title={asset.url}>{asset.url}</a>
+                <small>
+                  {asset.mimeType ?? asset.extension?.toUpperCase() ?? "Type unavailable"}
+                  {" · "}
+                  {asset.referenceCount.toLocaleString()} reference{asset.referenceCount === 1 ? "" : "s"}
+                  {asset.discoveryMethods.length > 0 ? ` · ${asset.discoveryMethods.join(", ")}` : ""}
+                </small>
+                {asset.errorMessage && <small className="asset-error-text">{asset.errorMessage}</small>}
+              </div>
+              <span className={`asset-status ${asset.downloadStatus}`}>{asset.downloadStatus}</span>
+              <span className="asset-size">{asset.sizeBytes === null ? "—" : formatAssetBytes(asset.sizeBytes)}</span>
+            </article>
+          ))}
+        </div>
+      ) : result ? (
+        <div className="empty-row">
+          {result.report.discoveredAssets === 0 ? "No assets have been discovered for this crawl" : "No assets match these filters"}
+        </div>
+      ) : null}
+      {result && result.pagination.total > 0 && (
+        <div className="asset-pagination">
+          <span>
+            Showing {result.pagination.offset + 1}–{Math.min(result.pagination.offset + result.assets.length, result.pagination.total)}
+            {" of "}
+            {result.pagination.total.toLocaleString()}
+          </span>
+          <div>
+            <button className="secondary-button" disabled={page === 0 || loading} onClick={() => setPage((value) => Math.max(0, value - 1))}>Previous</button>
+            <small>Page {page + 1} of {totalPages}</small>
+            <button className="secondary-button" disabled={page + 1 >= totalPages || loading} onClick={() => setPage((value) => value + 1)}>Next</button>
+          </div>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -589,6 +753,7 @@ function ProjectOverview() {
           )}
         </section>
       </div>
+      {selected && <AssetInventory key={selected.run.id} runId={selected.run.id} runStatus={selected.run.status} />}
       {analysis && (
         <>
           <div className="section-heading reconstruction-heading">
