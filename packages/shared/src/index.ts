@@ -55,6 +55,54 @@ export interface CrawledPage {
   downloadedAssets: number;
 }
 
+export type AssetCategory = "image" | "font" | "stylesheet" | "script" | "media" | "data" | "model" | "document" | "other" | "unknown";
+export type AssetDownloadStatus = "pending" | "downloaded" | "failed" | "skipped" | "blocked";
+
+export interface CrawlAsset {
+  id: string;
+  projectId: string;
+  runId: string;
+  url: string;
+  canonicalUrl: string;
+  finalUrl: string | null;
+  filename: string | null;
+  extension: string | null;
+  category: AssetCategory;
+  mimeType: string | null;
+  httpStatus: number | null;
+  contentEncoding: string | null;
+  sizeBytes: number | null;
+  width: number | null;
+  height: number | null;
+  sourcePages: string[];
+  discoveryMethods: string[];
+  referenceCount: number;
+  discoveredAt: string;
+  lastAttemptedAt: string | null;
+  retryCount: number;
+  downloadStatus: AssetDownloadStatus;
+  archivePath: string | null;
+  storagePath: string | null;
+  sha256: string | null;
+  duplicateOfId: string | null;
+  errorMessage: string | null;
+}
+
+export interface CrawlAssetReport {
+  discoveredAssets: number;
+  downloadedAssets: number;
+  failedAssets: number;
+  skippedAssets: number;
+  blockedAssets: number;
+  pendingAssets: number;
+  duplicateReferences: number;
+  duplicateContentAssets: number;
+  unknownTypeAssets: number;
+  assetsWithUnavailableMetadata: number;
+  totalDownloadedBytes: number;
+  byCategory: Record<AssetCategory, number>;
+}
+
 export interface EvidenceRecord {
   id: string;
   reportId: string;

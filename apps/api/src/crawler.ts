@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { chromium, type Browser, type Page } from "playwright";
@@ -8,11 +9,11 @@ import type { Database } from "./database.js";
 import { config } from "./config.js";
 import { assertPublicHttpUrl } from "./url-safety.js";
 import { crawlAssetPath, crawlPageKey, crawlSourcePath } from "./crawl-archive.js";
+import { createAssetByteLimitTransform, extractImageDimensions, identifyAsset, isSupportedAsset, normalizeAssetUrl } from "./asset-intelligence.js";
 
 const LOAD_STATE_TIMEOUT_MS = 5_000;
 const LOADER_SETTLE_TIMEOUT_MS = 15_000;
 const MAX_INLINE_TEXT_ASSET_BYTES = 50 * 1024 * 1024;
-const ASSET_EXTENSIONS = /^(?:avif|jxl|apng|webp|png|jpe?g|gif|svgz?|ico|woff2?|ttf|otf|eot|css|m?js|map|wasm|json|webmanifest|mp4|m4v|mov|webm|mkv|avi|ogv|mp3|m4a|aac|wav|ogg|opus|flac|midi?|aiff|m3u8|mpd|m4s|ts|glb|gltf|bin|obj|mtl|fbx|stl|usdz|ktx2?|basis|hdr|exr|pdf|xml|txt|lottie|dae|3ds|ply)$/i;
 const ASSET_REFERENCE_PATTERN = /(["'`])((?:(?:https?:)?\/\/[^"'`\s\\]+|\/[^"'`\s\\]+|\.\.?\/[^"'`\s\\]+)\.(?:avif|jxl|apng|webp|png|jpe?g|gif|svgz?|ico|woff2?|ttf|otf|eot|css|m?js|map|wasm|json|webmanifest|mp4|m4v|mov|webm|mkv|avi|ogv|mp3|m4a|aac|wav|ogg|opus|flac|midi?|aiff|m3u8|mpd|m4s|ts|glb|gltf|bin|obj|mtl|fbx|stl|usdz|ktx2?|basis|hdr|exr|pdf|xml|txt|lottie|dae|3ds|ply)(?:[?#][^"'`\s\\]*)?)\1/gi;
 
 function pageFailureMessage(error: unknown): string {
@@ -89,35 +90,14 @@ export function extractResourceReferences(body: string, contentType: string, bas
   return [...references];
 }
 
-function isStaticResource(contentType: string, url: URL): boolean {
-  const type = contentType.split(";")[0].trim().toLowerCase();
-  const extension = path.extname(url.pathname).slice(1).toLowerCase();
-  return /^(image|font|audio|video)\//.test(type) ||
-    [
-      "text/css",
-      "text/javascript",
-      "application/javascript",
-      "application/x-javascript",
-      "text/ecmascript",
-      "application/ecmascript",
-      "application/wasm",
-      "application/font-woff",
-      "application/x-font-ttf",
-      "application/vnd.apple.mpegurl",
-      "application/x-mpegurl",
-      "application/dash+xml",
-      "model/gltf+json",
-      "model/gltf-binary"
-    ].includes(type) ||
-    ASSET_EXTENSIONS.test(extension);
-}
-
 export class Crawler {
   private browser: Browser | null = null;
   private readonly cancelled = new Set<string>();
+  private readonly assetAbortControllers = new Map<string, AbortController>();
 
   cancel(runId: string): void {
     this.cancelled.add(runId);
+    this.assetAbortControllers.get(runId)?.abort();
   }
 
   private resolveChromiumExecutable(): string | undefined {
@@ -296,8 +276,11 @@ export class Crawler {
             }
           }).slice(0, config.crawlerMaxAssetsPerPage);
           const downloaded = await this.downloadAssets(
+            database,
+            projectId,
             runId,
             pageKey,
+            pageUrl,
             discoveredAssets
           );
           const screenshotName = `${runId}-${pageKey}.png`;
@@ -473,13 +456,13 @@ export class Crawler {
     });
   }
 
-  private async fetchPublicResource(input: URL): Promise<Response> {
+  private async fetchPublicResource(input: URL, signal: AbortSignal): Promise<Response> {
     let target = input;
     for (let redirects = 0; redirects <= 5; redirects++) {
       await assertPublicHttpUrl(target.toString());
       const response = await fetch(target, {
         redirect: "manual",
-        signal: AbortSignal.timeout(config.crawlerResourceTimeoutMs)
+        signal: AbortSignal.any([signal, AbortSignal.timeout(config.crawlerResourceTimeoutMs)])
       });
       if (response.status < 300 || response.status >= 400) return response;
       const location = response.headers.get("location");
@@ -519,70 +502,220 @@ export class Crawler {
   }
 
   private async downloadAssets(
+    database: Database,
+    projectId: string,
     runId: string,
     pageKey: string,
+    sourcePage: string,
     assetUrls: string[]
   ): Promise<{ count: number; assetUrls: string[] }> {
     const assetDirectory = path.join(config.artifactsPath, `${runId}-assets`, pageKey);
     fs.mkdirSync(assetDirectory, { recursive: true });
     let count = 0;
+    let downloadedBytes = database.getCrawlAssetReport(runId).totalDownloadedBytes;
     const seen = new Set<string>();
     const queue = [...assetUrls];
     let cursor = 0;
     while (cursor < queue.length && seen.size < config.crawlerMaxAssetsPerPage) {
-      const assetUrl = queue[cursor++];
-      let url: URL;
-      try {
-        url = new URL(assetUrl);
-        url.hash = "";
-      } catch {
-        continue;
-      }
-      const normalizedUrl = url.toString();
+      const normalizedUrl = normalizeAssetUrl(queue[cursor++]);
+      if (!normalizedUrl) continue;
+      const url = new URL(normalizedUrl);
+      const initialMetadata = identifyAsset(normalizedUrl);
+      let asset = database.registerCrawlAsset({
+        projectId,
+        runId,
+        url: normalizedUrl,
+        canonicalUrl: normalizedUrl,
+        category: initialMetadata.category,
+        filename: initialMetadata.filename,
+        extension: initialMetadata.extension,
+        sourcePage,
+        discoveryMethod: "browser-page-observation"
+      });
       if (seen.has(normalizedUrl)) continue;
       seen.add(normalizedUrl);
-      let filePath: string | null = null;
-      try {
-        const response = await this.fetchPublicResource(url);
-        if (!response.ok) {
-          await response.body?.cancel();
+      const filePath = crawlAssetPath(config.artifactsPath, runId, pageKey, normalizedUrl);
+      if (asset.downloadStatus === "downloaded" && asset.storagePath) {
+        const existingPath = path.resolve(config.artifactsPath, ...asset.storagePath.split("/"));
+        const artifactRoot = path.resolve(config.artifactsPath);
+        if (existingPath.startsWith(`${artifactRoot}${path.sep}`) && fs.existsSync(existingPath)) {
+          if (existingPath !== filePath) fs.copyFileSync(existingPath, filePath);
+          count++;
           continue;
         }
-        const contentType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
-        if (!isStaticResource(contentType, url) || !response.body) {
-          await response.body?.cancel();
-          continue;
-        }
-        filePath = crawlAssetPath(config.artifactsPath, runId, pageKey, normalizedUrl);
-        await pipeline(Readable.from(response.body), fs.createWriteStream(filePath));
-        const fileSize = fs.statSync(filePath).size;
-        if (fileSize === 0) {
-          fs.rmSync(filePath, { force: true });
-          continue;
-        }
-        count++;
-
-        const extension = path.extname(url.pathname).toLowerCase();
-        const isTextResource = contentType === "text/css" || JAVASCRIPT_TYPES.has(contentType) ||
-          contentType === "application/json" || contentType.endsWith("+json") ||
-          contentType === "image/svg+xml" ||
-          contentType === "application/vnd.apple.mpegurl" || contentType === "application/x-mpegurl" ||
-          contentType === "application/dash+xml" ||
-          /\.(css|m?js|map|json|webmanifest|svgz?|m3u8|mpd|xml)$/i.test(extension);
-        if (isTextResource && fileSize <= MAX_INLINE_TEXT_ASSET_BYTES &&
-          seen.size + queue.length < config.crawlerMaxAssetsPerPage) {
-          const resourceBase = response.url || normalizedUrl;
-          for (const reference of extractResourceReferences(fs.readFileSync(filePath, "utf8"), contentType, resourceBase)) {
-            queue.push(reference);
-          }
-        }
-      } catch (error) {
-        if (filePath && fs.existsSync(filePath)) fs.rmSync(filePath, { force: true });
-        console.warn(
-          `Failed to capture crawl asset ${url.origin}${url.pathname}:`,
-          error instanceof Error ? error.name : "UnknownError"
-        );
+        asset = database.updateCrawlAsset(asset.id, {
+          downloadStatus: "pending",
+          storagePath: null,
+          errorMessage: "ASSET_FILE_MISSING"
+        }) ?? asset;
       }
+      if (asset.downloadStatus !== "pending") continue;
+
+      const allowedBytes = Math.min(config.crawlerMaxAssetBytes, config.crawlerMaxTotalAssetBytes - downloadedBytes);
+      if (allowedBytes <= 0) {
+        database.updateCrawlAsset(asset.id, {
+          downloadStatus: "skipped",
+          errorMessage: "CRAWL_ASSET_BYTE_LIMIT_REACHED"
+        });
+        continue;
+      }
+
+      let terminalStatus: "failed" | "skipped" | "blocked" = "failed";
+      let terminalMessage = "ASSET_DOWNLOAD_FAILED";
+      let success = false;
+      for (let attempt = 0; attempt <= config.crawlerAssetRetries; attempt++) {
+        if (this.cancelled.has(runId)) {
+          terminalStatus = "skipped";
+          terminalMessage = "CRAWL_CANCELLED";
+          break;
+        }
+        let bytesReceived = 0;
+        let hash: ReturnType<typeof createHash> | null = null;
+        const controller = new AbortController();
+        this.assetAbortControllers.set(runId, controller);
+        database.updateCrawlAsset(asset.id, {
+          lastAttemptedAt: new Date().toISOString(),
+          retryCount: asset.retryCount + attempt,
+          downloadStatus: "pending",
+          errorMessage: null
+        });
+        try {
+          const response = await this.fetchPublicResource(url, controller.signal);
+          const finalUrl = normalizeAssetUrl(response.url || normalizedUrl) ?? normalizedUrl;
+          const contentType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase() || null;
+          const metadata = identifyAsset(finalUrl, contentType ?? "");
+          asset = database.updateCrawlAsset(asset.id, {
+            finalUrl,
+            filename: metadata.filename,
+            extension: metadata.extension,
+            category: metadata.category,
+            mimeType: metadata.mimeType,
+            httpStatus: response.status,
+            contentEncoding: response.headers.get("content-encoding")
+          }) ?? asset;
+          if (!response.ok) {
+            await response.body?.cancel();
+            terminalStatus = "failed";
+            terminalMessage = `HTTP_${response.status}`;
+            if (attempt < config.crawlerAssetRetries && (response.status === 408 || response.status === 429 || response.status >= 500)) {
+              await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
+              continue;
+            }
+            break;
+          }
+          if (!isSupportedAsset(metadata.category) || !response.body) {
+            await response.body?.cancel();
+            terminalStatus = "skipped";
+            terminalMessage = "UNSUPPORTED_RESOURCE_TYPE";
+            database.updateCrawlAsset(asset.id, {
+              mimeType: metadata.mimeType,
+              errorMessage: terminalMessage,
+              downloadStatus: terminalStatus
+            });
+            break;
+          }
+
+          const contentLength = Number(response.headers.get("content-length"));
+          if (Number.isFinite(contentLength) && contentLength > allowedBytes) {
+            await response.body.cancel();
+            terminalStatus = "skipped";
+            terminalMessage = contentLength > config.crawlerMaxAssetBytes
+              ? "ASSET_FILE_SIZE_LIMIT_EXCEEDED"
+              : "CRAWL_ASSET_BYTE_LIMIT_REACHED";
+            database.updateCrawlAsset(asset.id, {
+              finalUrl,
+              mimeType: metadata.mimeType,
+              httpStatus: response.status,
+              contentEncoding: response.headers.get("content-encoding"),
+              downloadStatus: terminalStatus,
+              errorMessage: terminalMessage
+            });
+            break;
+          }
+
+          hash = createHash("sha256");
+          const limiter = createAssetByteLimitTransform(allowedBytes, (chunk) => {
+            hash!.update(chunk);
+            bytesReceived += chunk.length;
+          });
+          await pipeline(Readable.from(response.body), limiter, fs.createWriteStream(filePath));
+          if (bytesReceived === 0) {
+            fs.rmSync(filePath, { force: true });
+            terminalStatus = "failed";
+            terminalMessage = "EMPTY_ASSET_RESPONSE";
+            break;
+          }
+
+          const head = Buffer.alloc(Math.min(bytesReceived, 256 * 1024));
+          const fd = fs.openSync(filePath, "r");
+          try {
+            fs.readSync(fd, head, 0, head.length, 0);
+          } finally {
+            fs.closeSync(fd);
+          }
+          const dimensions = extractImageDimensions(head, metadata.mimeType, metadata.extension);
+          const storagePath = path.relative(config.artifactsPath, filePath).split(path.sep).join("/");
+          const sha256 = hash.digest("hex");
+          const duplicate = database.getCrawlAssetBySha256(runId, sha256);
+          database.updateCrawlAsset(asset.id, {
+            finalUrl,
+            filename: metadata.filename,
+            extension: metadata.extension,
+            category: metadata.category,
+            mimeType: metadata.mimeType,
+            httpStatus: response.status,
+            contentEncoding: response.headers.get("content-encoding"),
+            sizeBytes: bytesReceived,
+            width: dimensions?.width ?? null,
+            height: dimensions?.height ?? null,
+            downloadStatus: "downloaded",
+            storagePath,
+            sha256,
+            duplicateOfId: duplicate?.id ?? null,
+            errorMessage: null
+          });
+          downloadedBytes += bytesReceived;
+          count++;
+          success = true;
+
+          const extension = metadata.extension ?? "";
+          const isTextResource = metadata.category === "stylesheet" || metadata.category === "script" ||
+            metadata.category === "data" || (metadata.category === "image" && metadata.mimeType === "image/svg+xml") ||
+            ["m3u8", "mpd"].includes(extension);
+          if (isTextResource && bytesReceived <= MAX_INLINE_TEXT_ASSET_BYTES &&
+            seen.size + queue.length < config.crawlerMaxAssetsPerPage) {
+            for (const reference of extractResourceReferences(fs.readFileSync(filePath, "utf8"), metadata.mimeType ?? "", finalUrl)) {
+              queue.push(reference);
+            }
+          }
+          break;
+        } catch (error) {
+          if (fs.existsSync(filePath)) fs.rmSync(filePath, { force: true });
+          const message = error instanceof Error ? error.message : "ASSET_DOWNLOAD_FAILED";
+          terminalStatus = this.cancelled.has(runId) ? "skipped"
+            : /PRIVATE_NETWORK|INVALID_PROTOCOL|CREDENTIAL_URL|HOST_NOT_RESOLVED/.test(message) ? "blocked"
+              : /ASSET_SIZE_LIMIT/.test(message) ? "skipped" : "failed";
+          terminalMessage = this.cancelled.has(runId) ? "CRAWL_CANCELLED"
+            : /ASSET_SIZE_LIMIT/.test(message) ? "ASSET_SIZE_LIMIT_EXCEEDED" : message.slice(0, 500);
+          if (terminalStatus === "failed" && attempt < config.crawlerAssetRetries) {
+            await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
+            continue;
+          }
+          break;
+        } finally {
+          if (this.assetAbortControllers.get(runId) === controller) this.assetAbortControllers.delete(runId);
+        }
+      }
+      if (!success) {
+        database.updateCrawlAsset(asset.id, {
+          downloadStatus: terminalStatus,
+          errorMessage: terminalMessage
+        });
+        if (terminalStatus === "failed" || terminalStatus === "blocked") {
+          console.warn(`Failed to capture crawl asset ${url.origin}${url.pathname}: ${terminalMessage}`);
+        }
+      }
+      if (this.cancelled.has(runId)) break;
     }
     return { count, assetUrls: [...seen] };
   }

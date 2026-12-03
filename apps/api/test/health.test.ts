@@ -4,10 +4,14 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { unzipSync, strFromU8 } from "fflate";
+import { Readable, Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { buildServer } from "../src/index.js";
 import { Database } from "../src/database.js";
 import { createCrawlArchive, crawlAssetPath, crawlPageKey, crawlSourcePath } from "../src/crawl-archive.js";
 import { extractResourceReferences } from "../src/crawler.js";
+import { createAssetByteLimitTransform, extractImageDimensions, identifyAsset, normalizeAssetUrl, sha256File } from "../src/asset-intelligence.js";
+import { createHash } from "node:crypto";
 
 function createTestServer() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "extractor-"));
@@ -49,6 +53,108 @@ test("persists crawl errors on failed pages", () => {
   assert.equal(database.listCrawledPages(run.id)[0]?.crawlError, "Navigation timed out");
   database.close();
   fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("asset records deduplicate references and report persisted download outcomes", () => {
+  const { database, directory } = createTestServer();
+  const project = database.createProject({ name: "Asset fixture", targetUrl: "https://example.com/" });
+  const run = database.createCrawlRun(project.id, 1, 0);
+  const input = {
+    projectId: project.id,
+    runId: run.id,
+    url: "https://cdn.example.com/image.png",
+    canonicalUrl: "https://cdn.example.com/image.png",
+    category: "image" as const,
+    filename: "image.png",
+    extension: "png",
+    sourcePage: "https://example.com/",
+    discoveryMethod: "rendered-dom"
+  };
+  const first = database.registerCrawlAsset(input);
+  const second = database.registerCrawlAsset({
+    ...input,
+    sourcePage: "https://example.com/gallery",
+    discoveryMethod: "performance-timing"
+  });
+  assert.equal(first.id, second.id);
+  assert.equal(second.referenceCount, 2);
+  assert.deepEqual(second.sourcePages, ["https://example.com/", "https://example.com/gallery"]);
+  database.updateCrawlAsset(first.id, {
+    downloadStatus: "downloaded",
+    mimeType: "image/png",
+    sizeBytes: 123,
+    sha256: "abc123",
+    storagePath: `${run.id}-assets/image.png`
+  });
+  const sameContent = database.registerCrawlAsset({
+    ...input,
+    url: "https://cdn.example.com/image-copy.png",
+    canonicalUrl: "https://cdn.example.com/image-copy.png",
+    filename: "image-copy.png"
+  });
+  database.updateCrawlAsset(sameContent.id, {
+    downloadStatus: "downloaded",
+    mimeType: "image/png",
+    sizeBytes: 123,
+    sha256: "abc123",
+    duplicateOfId: first.id,
+    storagePath: `${run.id}-assets/image-copy.png`
+  });
+
+  const records = database.listCrawlAssets(run.id);
+  const report = database.getCrawlAssetReport(run.id);
+  assert.equal(records.length, 2);
+  assert.equal(records[0]?.downloadStatus, "downloaded");
+  assert.equal(records[0]?.discoveryMethods.includes("performance-timing"), true);
+  assert.equal(records[1]?.duplicateOfId, first.id);
+  assert.equal(report.discoveredAssets, 2);
+  assert.equal(report.downloadedAssets, 2);
+  assert.equal(report.duplicateReferences, 1);
+  assert.equal(report.duplicateContentAssets, 1);
+  assert.equal(report.totalDownloadedBytes, 246);
+  assert.equal(report.byCategory.image, 2);
+  database.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("asset normalization, type recognition, image metadata, and file hashing are bounded and factual", async () => {
+  assert.equal(normalizeAssetUrl("../hero.png#section", "https://example.com/assets/"), "https://example.com/hero.png");
+  assert.equal(normalizeAssetUrl("data:image/png;base64,abc"), null);
+  assert.equal(normalizeAssetUrl("https://user:pass@example.com/hero.png"), null);
+  assert.equal(identifyAsset("https://example.com/app.js", "text/javascript; charset=utf-8").category, "script");
+  assert.equal(identifyAsset("https://example.com/image.jpg", "text/html").category, "unknown");
+
+  const png = Buffer.alloc(24);
+  Buffer.from("89504e470d0a1a0a", "hex").copy(png);
+  png.writeUInt32BE(640, 16);
+  png.writeUInt32BE(480, 20);
+  assert.deepEqual(extractImageDimensions(png, "image/png", "png"), { width: 640, height: 480 });
+  assert.equal(extractImageDimensions(Buffer.from("not an image"), "image/png", "png"), null);
+
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "extractor-asset-hash-"));
+  const file = path.join(directory, "asset.bin");
+  fs.writeFileSync(file, "asset bytes");
+  assert.equal(await sha256File(file), createHash("sha256").update("asset bytes").digest("hex"));
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("asset stream byte limit rejects oversized bodies before writing them", async () => {
+  const chunks: Buffer[] = [];
+  const destination = new Writable({
+    write(chunk: Buffer, _encoding, callback) {
+      chunks.push(Buffer.from(chunk));
+      callback();
+    }
+  });
+  await assert.rejects(
+    pipeline(
+      Readable.from([Buffer.from("123"), Buffer.from("456")]),
+      createAssetByteLimitTransform(5, () => undefined),
+      destination
+    ),
+    /ASSET_SIZE_LIMIT_EXCEEDED/
+  );
+  assert.equal(Buffer.concat(chunks).toString(), "123");
 });
 
 test("creates and lists a project", async () => {

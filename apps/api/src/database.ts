@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { AiTask, AnalysisReport, CreateProjectInput, CrawledPage, CrawlRun, EvidenceRecord, Notification, PlatformStatus, Project, ReconstructionRun, ValidationRun } from "@extractor/shared";
+import type { AiTask, AnalysisReport, CreateProjectInput, CrawlAsset, CrawlAssetReport, CrawledPage, CrawlRun, EvidenceRecord, Notification, PlatformStatus, Project, ReconstructionRun, ValidationRun } from "@extractor/shared";
 import { randomUUID } from "node:crypto";
 
 export class Database {
@@ -55,6 +55,43 @@ export class Database {
       );
       CREATE INDEX IF NOT EXISTS idx_crawl_runs_project ON crawl_runs(project_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_crawled_pages_run ON crawled_pages(run_id);
+      CREATE TABLE IF NOT EXISTS crawl_assets (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        url TEXT NOT NULL,
+        canonical_url TEXT NOT NULL,
+        final_url TEXT,
+        filename TEXT,
+        extension TEXT,
+        category TEXT NOT NULL,
+        mime_type TEXT,
+        http_status INTEGER,
+        content_encoding TEXT,
+        size_bytes INTEGER,
+        width INTEGER,
+        height INTEGER,
+        source_pages TEXT NOT NULL DEFAULT '[]',
+        discovery_methods TEXT NOT NULL DEFAULT '[]',
+        reference_count INTEGER NOT NULL DEFAULT 1,
+        discovered_at TEXT NOT NULL,
+        last_attempted_at TEXT,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        download_status TEXT NOT NULL CHECK(download_status IN ('pending', 'downloaded', 'failed', 'skipped', 'blocked')),
+        archive_path TEXT,
+        storage_path TEXT,
+        sha256 TEXT,
+        duplicate_of_id TEXT,
+        error_message TEXT,
+        UNIQUE(run_id, canonical_url),
+        FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+        FOREIGN KEY(run_id) REFERENCES crawl_runs(id) ON DELETE CASCADE,
+        FOREIGN KEY(duplicate_of_id) REFERENCES crawl_assets(id) ON DELETE SET NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_crawl_assets_project_status ON crawl_assets(project_id, download_status);
+      CREATE INDEX IF NOT EXISTS idx_crawl_assets_run_status ON crawl_assets(run_id, download_status);
+      CREATE INDEX IF NOT EXISTS idx_crawl_assets_run_category ON crawl_assets(run_id, category);
+      CREATE INDEX IF NOT EXISTS idx_crawl_assets_run_hash ON crawl_assets(run_id, sha256);
       CREATE TABLE IF NOT EXISTS analysis_reports (
         id TEXT PRIMARY KEY,
         run_id TEXT NOT NULL,
@@ -272,6 +309,156 @@ export class Database {
     }));
   }
 
+  registerCrawlAsset(input: {
+    projectId: string;
+    runId: string;
+    url: string;
+    canonicalUrl: string;
+    category: CrawlAsset["category"];
+    filename: string | null;
+    extension: string | null;
+    sourcePage: string;
+    discoveryMethod: string;
+  }): CrawlAsset {
+    const { sourcePage, discoveryMethod, ...recordInput } = input;
+    const existing = this.getCrawlAssetByCanonicalUrl(input.runId, input.canonicalUrl);
+    if (existing) {
+      const sourcePages = [...new Set([...existing.sourcePages, sourcePage])];
+      const discoveryMethods = [...new Set([...existing.discoveryMethods, discoveryMethod])];
+      const updated = {
+        ...existing,
+        sourcePages,
+        discoveryMethods,
+        referenceCount: existing.referenceCount + 1
+      };
+      this.db.prepare(
+        "UPDATE crawl_assets SET source_pages = ?, discovery_methods = ?, reference_count = ? WHERE id = ?"
+      ).run(JSON.stringify(sourcePages), JSON.stringify(discoveryMethods), updated.referenceCount, existing.id);
+      return updated;
+    }
+
+    const asset: CrawlAsset = {
+      id: randomUUID(),
+      ...recordInput,
+      sourcePages: [sourcePage],
+      discoveryMethods: [discoveryMethod],
+      referenceCount: 1,
+      finalUrl: null,
+      mimeType: null,
+      httpStatus: null,
+      contentEncoding: null,
+      sizeBytes: null,
+      width: null,
+      height: null,
+      discoveredAt: new Date().toISOString(),
+      lastAttemptedAt: null,
+      retryCount: 0,
+      downloadStatus: "pending",
+      archivePath: null,
+      storagePath: null,
+      sha256: null,
+      duplicateOfId: null,
+      errorMessage: null
+    };
+    this.db.prepare(
+      "INSERT INTO crawl_assets (id, project_id, run_id, url, canonical_url, final_url, filename, extension, category, mime_type, http_status, content_encoding, size_bytes, width, height, source_pages, discovery_methods, reference_count, discovered_at, last_attempted_at, retry_count, download_status, archive_path, storage_path, sha256, duplicate_of_id, error_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ).run(
+      asset.id, asset.projectId, asset.runId, asset.url, asset.canonicalUrl, asset.finalUrl, asset.filename,
+      asset.extension, asset.category, asset.mimeType, asset.httpStatus, asset.contentEncoding, asset.sizeBytes,
+      asset.width, asset.height, JSON.stringify(asset.sourcePages), JSON.stringify(asset.discoveryMethods),
+      asset.referenceCount, asset.discoveredAt, asset.lastAttemptedAt, asset.retryCount, asset.downloadStatus,
+      asset.archivePath, asset.storagePath, asset.sha256, asset.duplicateOfId, asset.errorMessage
+    );
+    return asset;
+  }
+
+  getCrawlAsset(id: string): CrawlAsset | undefined {
+    const row = this.db.prepare("SELECT * FROM crawl_assets WHERE id = ?").get(id);
+    return row ? this.toCrawlAsset(row) : undefined;
+  }
+
+  getCrawlAssetByCanonicalUrl(runId: string, canonicalUrl: string): CrawlAsset | undefined {
+    const row = this.db.prepare(
+      "SELECT * FROM crawl_assets WHERE run_id = ? AND (canonical_url = ? OR final_url = ?) ORDER BY CASE WHEN canonical_url = ? THEN 0 ELSE 1 END LIMIT 1"
+    ).get(runId, canonicalUrl, canonicalUrl, canonicalUrl);
+    return row ? this.toCrawlAsset(row) : undefined;
+  }
+
+  getCrawlAssetBySha256(runId: string, sha256: string): CrawlAsset | undefined {
+    const row = this.db.prepare(
+      "SELECT * FROM crawl_assets WHERE run_id = ? AND sha256 = ? AND download_status = 'downloaded' AND duplicate_of_id IS NULL ORDER BY discovered_at LIMIT 1"
+    ).get(runId, sha256);
+    return row ? this.toCrawlAsset(row) : undefined;
+  }
+
+  updateCrawlAsset(id: string, values: Partial<Pick<CrawlAsset,
+    "finalUrl" | "filename" | "extension" | "category" | "mimeType" | "httpStatus" | "contentEncoding" | "sizeBytes" | "width" | "height" |
+    "lastAttemptedAt" | "retryCount" | "downloadStatus" | "archivePath" | "storagePath" | "sha256" | "duplicateOfId" | "errorMessage"
+  >>): CrawlAsset | undefined {
+    const existing = this.getCrawlAsset(id);
+    if (!existing) return undefined;
+    const next = { ...existing, ...values };
+    this.db.prepare(
+      "UPDATE crawl_assets SET final_url = ?, filename = ?, extension = ?, category = ?, mime_type = ?, http_status = ?, content_encoding = ?, size_bytes = ?, width = ?, height = ?, last_attempted_at = ?, retry_count = ?, download_status = ?, archive_path = ?, storage_path = ?, sha256 = ?, duplicate_of_id = ?, error_message = ? WHERE id = ?"
+    ).run(
+      next.finalUrl, next.filename, next.extension, next.category, next.mimeType, next.httpStatus, next.contentEncoding,
+      next.sizeBytes, next.width, next.height, next.lastAttemptedAt, next.retryCount, next.downloadStatus,
+      next.archivePath, next.storagePath, next.sha256, next.duplicateOfId, next.errorMessage, id
+    );
+    return next;
+  }
+
+  listCrawlAssets(runId: string): CrawlAsset[] {
+    return this.db.prepare("SELECT * FROM crawl_assets WHERE run_id = ? ORDER BY discovered_at, rowid")
+      .all(runId).map((row) => this.toCrawlAsset(row));
+  }
+
+  getCrawlAssetReport(runId: string): CrawlAssetReport {
+    const totals = this.db.prepare(`
+      SELECT
+        COUNT(*) AS discovered_assets,
+        SUM(CASE WHEN download_status = 'downloaded' THEN 1 ELSE 0 END) AS downloaded_assets,
+        SUM(CASE WHEN download_status = 'failed' THEN 1 ELSE 0 END) AS failed_assets,
+        SUM(CASE WHEN download_status = 'skipped' THEN 1 ELSE 0 END) AS skipped_assets,
+        SUM(CASE WHEN download_status = 'blocked' THEN 1 ELSE 0 END) AS blocked_assets,
+        SUM(CASE WHEN download_status = 'pending' THEN 1 ELSE 0 END) AS pending_assets,
+        SUM(reference_count - 1) AS duplicate_references,
+        SUM(CASE WHEN duplicate_of_id IS NOT NULL THEN 1 ELSE 0 END) AS duplicate_content_assets,
+        SUM(CASE WHEN category = 'unknown' THEN 1 ELSE 0 END) AS unknown_type_assets,
+        SUM(CASE
+          WHEN mime_type IS NULL OR size_bytes IS NULL OR
+            (category = 'image' AND mime_type != 'image/svg+xml' AND (width IS NULL OR height IS NULL))
+          THEN 1 ELSE 0 END
+        ) AS assets_with_unavailable_metadata,
+        SUM(CASE WHEN download_status = 'downloaded' THEN size_bytes ELSE 0 END) AS total_downloaded_bytes
+      FROM crawl_assets WHERE run_id = ?
+    `).get(runId);
+    const categories = this.db.prepare(
+      "SELECT category, COUNT(*) AS count FROM crawl_assets WHERE run_id = ? GROUP BY category"
+    ).all(runId);
+    const byCategory: CrawlAssetReport["byCategory"] = {
+      image: 0, font: 0, stylesheet: 0, script: 0, media: 0, data: 0, model: 0, document: 0, other: 0, unknown: 0
+    };
+    for (const row of categories) {
+      const category = String(row.category) as keyof typeof byCategory;
+      if (category in byCategory) byCategory[category] = Number(row.count);
+    }
+    return {
+      discoveredAssets: Number(totals?.discovered_assets ?? 0),
+      downloadedAssets: Number(totals?.downloaded_assets ?? 0),
+      failedAssets: Number(totals?.failed_assets ?? 0),
+      skippedAssets: Number(totals?.skipped_assets ?? 0),
+      blockedAssets: Number(totals?.blocked_assets ?? 0),
+      pendingAssets: Number(totals?.pending_assets ?? 0),
+      duplicateReferences: Number(totals?.duplicate_references ?? 0),
+      duplicateContentAssets: Number(totals?.duplicate_content_assets ?? 0),
+      unknownTypeAssets: Number(totals?.unknown_type_assets ?? 0),
+      assetsWithUnavailableMetadata: Number(totals?.assets_with_unavailable_metadata ?? 0),
+      totalDownloadedBytes: Number(totals?.total_downloaded_bytes ?? 0),
+      byCategory
+    };
+  }
+
   saveAnalysisReport(report: AnalysisReport): AnalysisReport {
     this.db.prepare(
       "INSERT OR REPLACE INTO analysis_reports (id, run_id, report_json, created_at) VALUES (?, ?, ?, ?)"
@@ -453,6 +640,38 @@ export class Database {
       status: row.status as Project["status"],
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at)
+    };
+  }
+
+  private toCrawlAsset(row: Record<string, unknown>): CrawlAsset {
+    return {
+      id: String(row.id),
+      projectId: String(row.project_id),
+      runId: String(row.run_id),
+      url: String(row.url),
+      canonicalUrl: String(row.canonical_url),
+      finalUrl: row.final_url == null ? null : String(row.final_url),
+      filename: row.filename == null ? null : String(row.filename),
+      extension: row.extension == null ? null : String(row.extension),
+      category: row.category as CrawlAsset["category"],
+      mimeType: row.mime_type == null ? null : String(row.mime_type),
+      httpStatus: row.http_status == null ? null : Number(row.http_status),
+      contentEncoding: row.content_encoding == null ? null : String(row.content_encoding),
+      sizeBytes: row.size_bytes == null ? null : Number(row.size_bytes),
+      width: row.width == null ? null : Number(row.width),
+      height: row.height == null ? null : Number(row.height),
+      sourcePages: this.parseJsonArray(row.source_pages),
+      discoveryMethods: this.parseJsonArray(row.discovery_methods),
+      referenceCount: Number(row.reference_count),
+      discoveredAt: String(row.discovered_at),
+      lastAttemptedAt: row.last_attempted_at == null ? null : String(row.last_attempted_at),
+      retryCount: Number(row.retry_count),
+      downloadStatus: row.download_status as CrawlAsset["downloadStatus"],
+      archivePath: row.archive_path == null ? null : String(row.archive_path),
+      storagePath: row.storage_path == null ? null : String(row.storage_path),
+      sha256: row.sha256 == null ? null : String(row.sha256),
+      duplicateOfId: row.duplicate_of_id == null ? null : String(row.duplicate_of_id),
+      errorMessage: row.error_message == null ? null : String(row.error_message)
     };
   }
 
