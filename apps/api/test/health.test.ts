@@ -9,7 +9,12 @@ import { pipeline } from "node:stream/promises";
 import { buildServer } from "../src/index.js";
 import { Database } from "../src/database.js";
 import { createCrawlArchive, crawlAssetPath, crawlPageKey, crawlSourcePath } from "../src/crawl-archive.js";
-import { extractResourceReferences } from "../src/crawler.js";
+import {
+  extractHtmlResourceReferences,
+  extractResourceReferences,
+  isSafeInteractionCandidate,
+  mergeResourceDiscoveries
+} from "../src/crawler.js";
 import { createAssetByteLimitTransform, extractImageDimensions, identifyAsset, normalizeAssetUrl, sha256File } from "../src/asset-intelligence.js";
 import { createHash } from "node:crypto";
 
@@ -38,6 +43,10 @@ test("persists crawl errors on failed pages", () => {
     title: "(crawl failed)",
     statusCode: null,
     crawlError: "Navigation timed out",
+    inaccessibleStylesheets: [],
+    discoveryLimitsReached: ["asset-discovery-limit"],
+    interactionDiscoveryRan: false,
+    interactionCount: 0,
     depth: 1,
     htmlBytes: 0,
     screenshotPath: null,
@@ -51,6 +60,7 @@ test("persists crawl errors on failed pages", () => {
   });
 
   assert.equal(database.listCrawledPages(run.id)[0]?.crawlError, "Navigation timed out");
+  assert.deepEqual(database.listCrawledPages(run.id)[0]?.discoveryLimitsReached, ["asset-discovery-limit"]);
   database.close();
   fs.rmSync(directory, { recursive: true, force: true });
 });
@@ -79,6 +89,17 @@ test("asset records deduplicate references and report persisted download outcome
   assert.equal(first.id, second.id);
   assert.equal(second.referenceCount, 2);
   assert.deepEqual(second.sourcePages, ["https://example.com/", "https://example.com/gallery"]);
+  database.updateCrawlAsset(first.id, {
+    requestMethod: "GET",
+    resourceType: "image",
+    initiatorType: "img",
+    browserStatus: 200,
+    browserMimeType: "image/png",
+    browserContentLength: 123
+  });
+  assert.equal(database.getCrawlAsset(first.id)?.browserStatus, 200);
+  assert.equal(database.getCrawlAsset(first.id)?.browserMimeType, "image/png");
+  assert.equal(database.getCrawlAsset(first.id)?.requestMethod, "GET");
   database.updateCrawlAsset(first.id, {
     downloadStatus: "downloaded",
     mimeType: "image/png",
@@ -215,6 +236,10 @@ test("analyzer produces evidence-backed report", async () => {
     title: "Example",
     statusCode: 200,
     crawlError: null,
+    inaccessibleStylesheets: [],
+    discoveryLimitsReached: [],
+    interactionDiscoveryRan: false,
+    interactionCount: 0,
     depth: 0,
     htmlBytes: 120,
     screenshotPath: null,
@@ -295,6 +320,10 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
     title: "Fixture",
     statusCode: 200,
     crawlError: null,
+    inaccessibleStylesheets: [],
+    discoveryLimitsReached: [],
+    interactionDiscoveryRan: false,
+    interactionCount: 0,
     depth: 0,
     htmlBytes: 36,
     screenshotPath,
@@ -314,6 +343,10 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
     title: "About",
     statusCode: 200,
     crawlError: null,
+    inaccessibleStylesheets: [],
+    discoveryLimitsReached: [],
+    interactionDiscoveryRan: false,
+    interactionCount: 0,
     depth: 1,
     htmlBytes: 34,
     screenshotPath: null,
@@ -416,6 +449,52 @@ test("resource discovery follows CSS, JavaScript, JSON, SVG, and streaming refer
   ]);
 });
 
+test("HTML discovery follows base URLs, responsive media, embedded content, and inline modules", () => {
+  const references = extractHtmlResourceReferences(
+    '<!doctype html><base href="/static/"><link rel="stylesheet" href="css/site.css"><img srcset="../img/hero.webp 1x, ../img/hero@2x.webp 2x"><video src="../media/intro.mp4" poster="../media/poster.jpg"></video><object data="../docs/guide.pdf"></object><a href="../docs/brochure.pdf">Download brochure</a><a href="../exports/data.csv" download>Export data</a><svg><use href="../icons/symbols.svg#play"></use></svg><script type="module">import("./chunks/view.js");</script>',
+    "https://example.com/pages/home"
+  ).sort();
+  assert.deepEqual(references, [
+    "https://example.com/docs/brochure.pdf",
+    "https://example.com/docs/guide.pdf",
+    "https://example.com/exports/data.csv",
+    "https://example.com/icons/symbols.svg",
+    "https://example.com/img/hero.webp",
+    "https://example.com/img/hero@2x.webp",
+    "https://example.com/media/intro.mp4",
+    "https://example.com/media/poster.jpg",
+    "https://example.com/static/chunks/view.js",
+    "https://example.com/static/css/site.css"
+  ]);
+});
+
+test("resource discovery merges methods and browser observations and limits interaction candidates", () => {
+  const merged = mergeResourceDiscoveries([
+    { url: "/images/hero.png#preview", discoveryMethod: "source-html" },
+    {
+      url: "https://example.com/images/hero.png",
+      discoveryMethod: "browser-network",
+      browserMetadata: { browserStatus: 200, browserMimeType: "image/png", resourceType: "image" }
+    }
+  ], "https://example.com/");
+  assert.equal(merged.length, 1);
+  assert.deepEqual(merged[0]?.discoveryMethods, ["source-html", "browser-network"]);
+  assert.deepEqual(merged[0]?.browserMetadata, {
+    browserStatus: 200,
+    browserMimeType: "image/png",
+    resourceType: "image"
+  });
+  assert.equal(isSafeInteractionCandidate({
+    tagName: "button", role: "tab", label: "Gallery", hasControlTarget: true, insideForm: false, disabled: false
+  }), true);
+  assert.equal(isSafeInteractionCandidate({
+    tagName: "button", role: "button", label: "Delete item", hasControlTarget: true, insideForm: false, disabled: false
+  }), false);
+  assert.equal(isSafeInteractionCandidate({
+    tagName: "button", role: "button", label: "Open menu", hasControlTarget: true, insideForm: true, disabled: false
+  }), false);
+});
+
 test("a redirected depth-zero page is archived as the root homepage", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "extractor-redirected-home-"));
   const artifactsPath = path.join(directory, "artifacts");
@@ -432,6 +511,10 @@ test("a redirected depth-zero page is archived as the root homepage", async () =
     title: "Localized homepage",
     statusCode: 200,
     crawlError: null,
+    inaccessibleStylesheets: [],
+    discoveryLimitsReached: [],
+    interactionDiscoveryRan: false,
+    interactionCount: 0,
     depth: 0,
     htmlBytes: 44,
     screenshotPath: null,

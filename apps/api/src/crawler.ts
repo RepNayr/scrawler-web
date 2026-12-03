@@ -5,6 +5,9 @@ import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { chromium, type Browser, type Page } from "playwright";
+import { initSync as initializeModuleLexer, parse as parseModule } from "es-module-lexer";
+import { parse as parseHtml, type DefaultTreeAdapterMap } from "parse5";
+import type { CrawlAsset } from "@extractor/shared";
 import type { Database } from "./database.js";
 import { config } from "./config.js";
 import { assertPublicHttpUrl } from "./url-safety.js";
@@ -31,14 +34,152 @@ const JAVASCRIPT_TYPES = new Set([
   "application/ecmascript"
 ]);
 
+type BrowserResourceMetadata = Pick<CrawlAsset,
+  "requestMethod" | "resourceType" | "initiatorType" | "referrerUrl" |
+  "browserStatus" | "browserMimeType" | "browserContentLength"
+>;
+
+export interface ResourceDiscovery {
+  url: string;
+  discoveryMethods: string[];
+  browserMetadata?: Partial<BrowserResourceMetadata>;
+}
+
+initializeModuleLexer();
+
+export function mergeResourceDiscoveries(
+  discoveries: Array<{ url: string; discoveryMethod: string; browserMetadata?: Partial<BrowserResourceMetadata> }>,
+  baseUrl: string
+): ResourceDiscovery[] {
+  const merged = new Map<string, ResourceDiscovery>();
+  for (const discovery of discoveries) {
+    const url = normalizeAssetUrl(discovery.url, baseUrl);
+    if (!url) continue;
+    const current = merged.get(url);
+    if (current) {
+      current.discoveryMethods = [...new Set([...current.discoveryMethods, discovery.discoveryMethod])];
+      if (discovery.browserMetadata) {
+        current.browserMetadata = { ...current.browserMetadata, ...Object.fromEntries(
+          Object.entries(discovery.browserMetadata).filter(([, value]) => value != null)
+        ) };
+      }
+    } else {
+      merged.set(url, {
+        url,
+        discoveryMethods: [discovery.discoveryMethod],
+        browserMetadata: discovery.browserMetadata
+      });
+    }
+  }
+  return [...merged.values()];
+}
+
+export function extractHtmlResourceReferences(html: string, baseUrl: string): string[] {
+  const document = parseHtml(html);
+  const add = (value: string, targetBase: string, output: Set<string>) => {
+    const reference = value.trim();
+    if (!reference || reference.startsWith("#")) return;
+    const normalized = normalizeAssetUrl(reference, targetBase);
+    if (normalized) output.add(normalized);
+  };
+  const findBaseUrl = (node: DefaultTreeAdapterMap["node"]): string | null => {
+    if ("tagName" in node && node.tagName === "base") {
+      const href = node.attrs.find((attribute) => attribute.name === "href")?.value;
+      if (href) return normalizeAssetUrl(href, baseUrl);
+    }
+    if ("childNodes" in node) {
+      for (const child of node.childNodes) {
+        const found = findBaseUrl(child);
+        if (found) return found;
+      }
+    }
+    return null;
+  };
+  const documentBase = findBaseUrl(document) ?? baseUrl;
+  const references = new Set<string>();
+  const srcsetAttributes = new Set(["srcset", "imagesrcset", "data-srcset", "data-lazy-srcset"]);
+  const resourceAttributes = new Set([
+    "src", "poster", "xlink:href", "data-src", "data-lazy-src", "data-original",
+    "data-original-src", "data-background", "data-bg", "data-poster", "background"
+  ]);
+  const linkRelations = new Set([
+    "stylesheet", "icon", "apple-touch-icon", "mask-icon", "preload", "prefetch",
+    "modulepreload", "manifest", "alternate"
+  ]);
+  const visit = (node: DefaultTreeAdapterMap["node"]): void => {
+    if ("tagName" in node) {
+      const attributes = new Map(node.attrs.map((attribute) => [attribute.name, attribute.value]));
+      for (const [name, value] of attributes) {
+        if (srcsetAttributes.has(name)) {
+          for (const entry of value.split(",")) {
+            const candidate = entry.trim().split(/\s+/)[0];
+            if (candidate) add(candidate, documentBase, references);
+          }
+        } else if (resourceAttributes.has(name)) {
+          add(value, documentBase, references);
+        } else if (name === "href" && (
+          node.tagName === "use" || node.tagName === "image" ||
+          node.tagName === "link" && (attributes.get("rel") ?? "").toLowerCase().split(/\s+/).some((rel) => linkRelations.has(rel))
+        )) {
+          add(value, documentBase, references);
+        } else if (node.tagName === "meta" && name === "content" &&
+          /^(?:og:(?:image|audio|video)|twitter:image(?::src)?)$/i.test(attributes.get("property") ?? attributes.get("name") ?? "")) {
+          add(value, documentBase, references);
+        } else if (node.tagName === "object" && name === "data") {
+          add(value, documentBase, references);
+        } else if (node.tagName === "a" && name === "href") {
+          const normalized = normalizeAssetUrl(value, documentBase);
+          if (attributes.has("download") || normalized && isSupportedAsset(identifyAsset(normalized).category)) {
+            add(value, documentBase, references);
+          }
+        } else if (name === "style") {
+          for (const reference of extractResourceReferences(value, "text/css", documentBase)) references.add(reference);
+        }
+      }
+      if (node.tagName === "style" || node.tagName === "script") {
+        const resourceType = node.tagName === "style"
+          ? "text/css"
+          : attributes.get("type") === "application/ld+json" || attributes.get("type") === "importmap"
+            ? "application/json" : "text/javascript";
+        for (const child of node.childNodes) {
+          if ("value" in child) {
+            for (const reference of extractResourceReferences(child.value, resourceType, documentBase)) references.add(reference);
+          }
+        }
+      }
+      if ("content" in node && node.tagName === "template") visit(node.content);
+    }
+    if ("childNodes" in node) {
+      for (const child of node.childNodes) visit(child);
+    }
+  };
+  visit(document);
+  return [...references];
+}
+
+export function isSafeInteractionCandidate(candidate: {
+  tagName: string;
+  role: string;
+  label: string;
+  hasControlTarget: boolean;
+  insideForm: boolean;
+  disabled: boolean;
+}): boolean {
+  const semanticControl = candidate.tagName === "summary" || candidate.role === "tab" || candidate.hasControlTarget;
+  const safeLabel = /\b(menu|navigation|gallery|photo|image|tab|expand|collapse|show|hide|more|accordion|slide)\b/i.test(candidate.label);
+  const unsafeLabel = /\b(delete|remove|submit|send|purchase|payment|checkout|buy|order|book|login|log ?out|sign ?in|sign ?out|save|upload)\b/i.test(candidate.label);
+  return semanticControl && !candidate.insideForm && !candidate.disabled && !unsafeLabel &&
+    (safeLabel || candidate.tagName === "summary" || candidate.role === "tab");
+}
+
 export function extractResourceReferences(body: string, contentType: string, baseUrl: string): string[] {
   const type = contentType.split(";")[0].trim().toLowerCase();
   const references = new Set<string>();
-  const add = (reference: string) => {
+  const add = (reference: string, targetBase = baseUrl) => {
     const value = reference.trim();
     if (!value || value.startsWith("#") || /\$[A-Za-z][\w-]*\$/.test(value)) return;
     try {
-      const url = new URL(value, baseUrl);
+      const url = new URL(value, targetBase);
       if (url.protocol !== "http:" && url.protocol !== "https:") return;
       url.hash = "";
       references.add(url.toString());
@@ -56,8 +197,21 @@ export function extractResourceReferences(body: string, contentType: string, bas
   }
 
   if (JAVASCRIPT_TYPES.has(type) || /\.(?:m?js)(?:$|[?#])/i.test(baseUrl)) {
-    const importPattern = /\b(?:import|export)\s+(?:[^'"]*?\s+from\s*)?(["'])([^"']+)\1|\bimport\s*\(\s*(["'])([^"']+)\3\s*\)|\bnew\s+URL\(\s*(["'])([^"']+)\5\s*,\s*import\.meta\.url\s*\)/g;
-    for (const match of body.matchAll(importPattern)) add(match[2] ?? match[4] ?? match[6] ?? "");
+    try {
+      const [imports] = parseModule(body);
+      for (const entry of imports) if (entry.n) add(entry.n, baseUrl);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "MODULE_PARSE_FAILED";
+      let resourcePath = baseUrl;
+      try {
+        resourcePath = new URL(baseUrl).pathname;
+      } catch {
+        // Keep the original value for non-URL references.
+      }
+      console.warn(`Could not parse module imports from ${resourcePath}: ${message.slice(0, 180)}`);
+    }
+    const importMetaUrlPattern = /\bnew\s+URL\(\s*(["'])([^"']+)\1\s*,\s*import\.meta\.url\s*\)/g;
+    for (const match of body.matchAll(importMetaUrlPattern)) add(match[2]!, baseUrl);
     for (const match of body.matchAll(/[#@]\s*sourceMappingURL\s*=\s*([^\s*]+)/g)) add(match[1]);
     for (const match of body.matchAll(ASSET_REFERENCE_PATTERN)) add(match[2]);
   }
@@ -165,13 +319,51 @@ export class Crawler {
         visited.add(normalized);
 
         const page = await context.newPage();
-        const observedResourceUrls = new Set<string>();
-        page.on("requestfinished", (request) => {
-          if (request.isNavigationRequest()) return;
-          const resourceUrl = request.url();
-          if (resourceUrl.startsWith("http://") || resourceUrl.startsWith("https://")) {
-            observedResourceUrls.add(resourceUrl);
+        const observedResources = new Map<string, Partial<BrowserResourceMetadata>>();
+        const interactionUrls = new Set<string>();
+        let interactionDiscoveryActive = false;
+        const recordBrowserResource = (resourceUrl: string, metadata: Partial<BrowserResourceMetadata>) => {
+          const canonicalUrl = normalizeAssetUrl(resourceUrl);
+          if (!canonicalUrl) return;
+          const previous = observedResources.get(canonicalUrl) ?? {};
+          observedResources.set(canonicalUrl, { ...previous, ...metadata });
+          if (interactionDiscoveryActive) interactionUrls.add(canonicalUrl);
+        };
+        const isMainFrameNavigation = (request: import("playwright").Request) => {
+          if (!request.isNavigationRequest()) return false;
+          try {
+            return request.frame().parentFrame() === null;
+          } catch {
+            return false;
           }
+        };
+        page.on("request", (request) => {
+          if (isMainFrameNavigation(request)) return;
+          const headers = request.headers();
+          recordBrowserResource(request.url(), {
+            requestMethod: request.method(),
+            resourceType: request.resourceType(),
+            referrerUrl: headers.referer ?? null
+          });
+        });
+        page.on("response", (response) => {
+          const request = response.request();
+          if (isMainFrameNavigation(request)) return;
+          const headers = response.headers();
+          const contentLength = Number(headers["content-length"]);
+          recordBrowserResource(request.url(), {
+            browserStatus: response.status(),
+            browserMimeType: headers["content-type"]?.split(";")[0]?.trim().toLowerCase() ?? null,
+            browserContentLength: Number.isSafeInteger(contentLength) && contentLength >= 0 ? contentLength : null
+          });
+        });
+        page.on("requestfailed", (request) => {
+          if (isMainFrameNavigation(request)) return;
+          recordBrowserResource(request.url(), {
+            requestMethod: request.method(),
+            resourceType: request.resourceType(),
+            referrerUrl: request.headers().referer ?? null
+          });
         });
         try {
           const target = await assertPublicHttpUrl(normalized);
@@ -186,28 +378,54 @@ export class Crawler {
           const pageUrl = finalTarget.toString();
           const pageKey = crawlPageKey(pageUrl);
           await this.waitForPageSettle(page);
-          await this.scrollForLazyResources(page);
+          const explorationStartedAt = Date.now();
+          const scrollResult = await this.scrollForLazyResources(page);
           await this.waitForOptionalLoadState(page, "networkidle", 2_500);
+          let interactionResult: { ran: boolean; count: number; limitReached: boolean; timeLimitReached: boolean };
+          try {
+            interactionResult = await this.exploreSafeInteractions(
+              page,
+              pageUrl,
+              explorationStartedAt,
+              () => { interactionDiscoveryActive = true; }
+            );
+          } catch (error) {
+            const message = error instanceof Error ? error.message : "INTERACTION_DISCOVERY_FAILED";
+            console.warn(`Safe interaction discovery failed on ${new URL(pageUrl).pathname}: ${message.slice(0, 180)}`);
+            interactionResult = { ran: config.crawlerInteractionDiscovery, count: 0, limitReached: false, timeLimitReached: false };
+          } finally {
+            interactionDiscoveryActive = false;
+          }
+          if (interactionResult.ran) await this.waitForOptionalLoadState(page, "networkidle", 1_000);
+          const postInteractionTarget = await assertPublicHttpUrl(page.url());
+          if (postInteractionTarget.origin !== origin) throw new Error("CROSS_ORIGIN_PAGE_NAVIGATION_BLOCKED");
+          if (postInteractionTarget.toString() !== pageUrl) {
+            await page.goto(pageUrl, { waitUntil: "commit", timeout: config.crawlerTimeoutMs });
+          }
           await page.waitForTimeout(config.crawlerSettleDelayMs);
 
           const html = await page.content();
           const title = await page.title();
+          let sourceHtml = "";
           const responseContentType = response?.headers()["content-type"] ?? "";
           if (response && /^(text\/html|application\/xhtml\+xml)(?:;|$)/i.test(responseContentType)) {
-            const sourceHtml = await response.text();
+            sourceHtml = await response.text();
             if (Buffer.byteLength(sourceHtml) <= 10 * 1024 * 1024) {
               fs.writeFileSync(crawlSourcePath(config.artifactsPath, runId, pageKey), sourceHtml, "utf8");
             }
           }
           const resourceUrls = await page.evaluate(() => ({
+            baseUrl: document.baseURI,
             stylesheets: Array.from(document.querySelectorAll<HTMLLinkElement>('link[rel~="stylesheet"]'))
               .map((element) => element.href),
             preloads: Array.from(document.querySelectorAll<HTMLLinkElement>('link[rel~="preload"][href], link[rel~="modulepreload"][href], link[rel~="icon"][href]'))
               .map((element) => element.href),
             scripts: Array.from(document.querySelectorAll<HTMLScriptElement>("script[src]"))
               .map((element) => element.src),
+            downloads: Array.from(document.querySelectorAll<HTMLAnchorElement>("a[download][href]"))
+              .map((element) => element.href),
             assets: Array.from(document.querySelectorAll<HTMLElement>(
-              "img[src], img[srcset], source[src], source[srcset], [data-src], [data-lazy-src], [data-original], [data-srcset], [data-lazy-srcset], [data-background], [data-bg], [data-poster]"
+              "img[src], img[srcset], picture source[src], picture source[srcset], video[src], video[poster], audio[src], source[src], source[srcset], track[src], input[type=image][src], [data-src], [data-lazy-src], [data-original], [data-original-src], [data-srcset], [data-lazy-srcset], [data-background], [data-bg], [data-poster]"
             ))
               .flatMap((element) => {
                 const values = [
@@ -215,12 +433,14 @@ export class Crawler {
                   element.getAttribute("data-src"),
                   element.getAttribute("data-lazy-src"),
                   element.getAttribute("data-original"),
+                  element.getAttribute("data-original-src"),
                   element.getAttribute("data-background"),
                   element.getAttribute("data-bg"),
                   element.getAttribute("data-poster")
                 ].filter((value): value is string => Boolean(value));
                 const srcsets = [
                   element.getAttribute("srcset"),
+                  element.getAttribute("imagesrcset"),
                   element.getAttribute("data-srcset"),
                   element.getAttribute("data-lazy-srcset")
                 ].filter((value): value is string => Boolean(value))
@@ -233,55 +453,100 @@ export class Crawler {
                   }
                 });
               }),
-            media: Array.from(document.querySelectorAll("video[src], audio[src], video[poster], source[src], track[src]"))
+            media: Array.from(document.querySelectorAll<HTMLMediaElement | HTMLSourceElement | HTMLTrackElement>(
+              "video[src], audio[src], video[poster], source[src], track[src]"
+            ))
               .flatMap((element) => {
                 if (element instanceof HTMLVideoElement) return [element.currentSrc, element.src, element.poster].filter(Boolean);
                 if (element instanceof HTMLAudioElement) return [element.currentSrc, element.src].filter(Boolean);
                 return [(element as HTMLSourceElement | HTMLTrackElement).src].filter(Boolean);
               }),
-            resources: performance.getEntriesByType("resource").map((entry) => entry.name),
+            svgReferences: Array.from(document.querySelectorAll(
+              "svg use[href],svg use[xlink\\:href],svg image[href],svg image[xlink\\:href]"
+            )).flatMap((element) => {
+              const reference = element.getAttribute("href") ?? element.getAttribute("xlink:href");
+              if (!reference || reference.startsWith("#")) return [];
+              try {
+                return [new URL(reference, document.baseURI).toString()];
+              } catch {
+                return [];
+              }
+            }),
+            otherLinks: Array.from(document.querySelectorAll<Element>(
+              'link[rel~="manifest"][href], link[rel~="prefetch"][href], link[rel~="alternate"][href], iframe[src], embed[src], object[data]'
+            )).map((element) => {
+              if (element instanceof HTMLLinkElement) return element.href;
+              return element.getAttribute("src") ?? element.getAttribute("data") ?? "";
+            }).filter(Boolean),
+            backgrounds: Array.from(document.querySelectorAll<HTMLElement>("*")).slice(0, 2000).flatMap((element) => {
+              const style = window.getComputedStyle(element);
+              return [style.backgroundImage, style.maskImage, style.borderImageSource, style.listStyleImage, style.cursor]
+                .flatMap((value) => Array.from(value.matchAll(/url\(\s*(['"]?)(.*?)\1\s*\)/gi), (match) => match[2] ?? ""))
+                .filter(Boolean);
+            }),
+            resources: performance.getEntriesByType("resource").map((entry) => {
+              const resource = entry as PerformanceResourceTiming;
+              return { url: resource.name, initiatorType: resource.initiatorType };
+            }),
             inlineCss: [
               ...Array.from(document.querySelectorAll("style")).map((element) => element.textContent ?? ""),
               ...Array.from(document.querySelectorAll<HTMLElement>("[style]"))
                 .map((element) => element.getAttribute("style") ?? "")
             ]
           }));
-          const extractedCss = await page.evaluate(() => {
+          const cssom = await page.evaluate(() => {
             const values: string[] = [];
+            const inaccessible: string[] = [];
             for (const sheet of Array.from(document.styleSheets)) {
               try {
                 for (const rule of Array.from(sheet.cssRules)) values.push(rule.cssText);
               } catch {
-                // Cross-origin or inaccessible stylesheet rules are omitted.
+                if (sheet.href) inaccessible.push(sheet.href);
               }
             }
-            return values;
+            return { values, inaccessible };
           });
-          const discoveredAssets = Array.from(new Set([
-            ...resourceUrls.stylesheets,
-            ...resourceUrls.preloads,
-            ...resourceUrls.scripts,
-            ...resourceUrls.media,
-            ...resourceUrls.assets,
-            ...resourceUrls.resources,
-            ...observedResourceUrls,
-            ...resourceUrls.inlineCss.flatMap((css) => extractResourceReferences(css, "text/css", pageUrl)),
-            ...extractedCss.flatMap((css) => extractResourceReferences(css, "text/css", pageUrl))
-          ])).filter((resourceUrl) => {
-            try {
-              const protocol = new URL(resourceUrl).protocol;
-              return protocol === "http:" || protocol === "https:";
-            } catch {
-              return false;
-            }
-          }).slice(0, config.crawlerMaxAssetsPerPage);
+          const allDiscoveries = mergeResourceDiscoveries([
+            ...extractHtmlResourceReferences(sourceHtml, response?.url() || pageUrl)
+              .map((url) => ({ url, discoveryMethod: "source-html" })),
+            ...resourceUrls.stylesheets.map((url) => ({ url, discoveryMethod: "rendered-stylesheet" })),
+            ...resourceUrls.preloads.map((url) => ({ url, discoveryMethod: "rendered-preload" })),
+            ...resourceUrls.scripts.map((url) => ({ url, discoveryMethod: "rendered-script" })),
+            ...resourceUrls.media.map((url) => ({ url, discoveryMethod: "rendered-media" })),
+            ...resourceUrls.svgReferences.map((url) => ({ url, discoveryMethod: "rendered-svg" })),
+            ...resourceUrls.assets.map((url) => ({ url, discoveryMethod: "rendered-dom" })),
+            ...resourceUrls.otherLinks.map((url) => ({ url, discoveryMethod: "rendered-link" })),
+            ...resourceUrls.downloads.map((url) => ({ url, discoveryMethod: "rendered-download-link" })),
+            ...resourceUrls.backgrounds.map((url) => ({ url, discoveryMethod: "computed-style" })),
+            ...resourceUrls.inlineCss.flatMap((css) =>
+              extractResourceReferences(css, "text/css", resourceUrls.baseUrl)
+                .map((url) => ({ url, discoveryMethod: "inline-css" }))
+            ),
+            ...cssom.values.flatMap((css) =>
+              extractResourceReferences(css, "text/css", resourceUrls.baseUrl)
+                .map((url) => ({ url, discoveryMethod: "cssom" }))
+            ),
+            ...resourceUrls.resources.map(({ url, initiatorType }) => ({
+              url,
+              discoveryMethod: "performance-timing",
+              browserMetadata: { initiatorType }
+            })),
+            ...[...observedResources.entries()].map(([url, browserMetadata]) => ({
+              url,
+              discoveryMethod: "browser-network",
+              browserMetadata
+            })),
+            ...[...interactionUrls].map((url) => ({ url, discoveryMethod: "safe-interaction" }))
+          ], resourceUrls.baseUrl);
+          const discoveries = allDiscoveries.slice(0, config.crawlerMaxAssetsPerPage);
+          const assetDiscoveryLimitReached = allDiscoveries.length > discoveries.length;
           const downloaded = await this.downloadAssets(
             database,
             projectId,
             runId,
             pageKey,
             pageUrl,
-            discoveredAssets
+            discoveries
           );
           const screenshotName = `${runId}-${pageKey}.png`;
           const screenshotPath = path.join(config.artifactsPath, screenshotName);
@@ -296,6 +561,17 @@ export class Crawler {
             title: title || "(untitled)",
             statusCode: response?.status() ?? null,
             crawlError: null,
+            inaccessibleStylesheets: cssom.inaccessible,
+            discoveryLimitsReached: [
+              ...(assetDiscoveryLimitReached || downloaded.limitReached ? ["asset-discovery-limit"] : []),
+              ...(scrollResult.limitReached ? ["scroll-step-limit"] : []),
+              ...(scrollResult.timeLimitReached ? ["scroll-time-limit"] : []),
+              ...(interactionResult.limitReached ? ["interaction-limit"] : []),
+              ...(interactionResult.timeLimitReached ? ["interaction-time-limit"] : []),
+              ...(Date.now() - explorationStartedAt >= config.crawlerMaxExplorationMs ? ["exploration-time-limit"] : [])
+            ],
+            interactionDiscoveryRan: interactionResult.ran,
+            interactionCount: interactionResult.count,
             depth: item.depth,
             htmlBytes: Buffer.byteLength(html),
             screenshotPath,
@@ -303,7 +579,7 @@ export class Crawler {
             stylesheetUrls: resourceUrls.stylesheets,
             scriptUrls: resourceUrls.scripts,
             assetUrls: downloaded.assetUrls,
-            extractedCss: [...resourceUrls.inlineCss, ...extractedCss],
+            extractedCss: [...resourceUrls.inlineCss, ...cssom.values],
             downloadedAssets: downloaded.count,
             crawledAt: new Date().toISOString()
           });
@@ -318,6 +594,7 @@ export class Crawler {
               try {
                 const candidate = await assertPublicHttpUrl(link);
                 if (candidate.origin === origin) {
+                  if (isSupportedAsset(identifyAsset(candidate.toString()).category)) continue;
                   queue.push({ url: this.normalizeUrl(candidate.toString()) ?? candidate.toString(), depth: item.depth + 1 });
                 }
               } catch {
@@ -334,6 +611,10 @@ export class Crawler {
             title: "(crawl failed)",
             statusCode: null,
             crawlError: message,
+            inaccessibleStylesheets: [],
+            discoveryLimitsReached: [],
+            interactionDiscoveryRan: false,
+            interactionCount: 0,
             depth: item.depth,
             htmlBytes: 0,
             screenshotPath: null,
@@ -444,16 +725,131 @@ export class Crawler {
     }
   }
 
-  private async scrollForLazyResources(page: Page): Promise<void> {
-    await page.evaluate(async () => {
+  private async scrollForLazyResources(page: Page): Promise<{
+    steps: number;
+    limitReached: boolean;
+    timeLimitReached: boolean;
+  }> {
+    return page.evaluate(async ({ maxSteps, maxDurationMs }) => {
       const step = Math.max(window.innerHeight * 0.8, 400);
-      const end = Math.min(document.documentElement.scrollHeight, step * 8);
-      for (let position = 0; position < end; position += step) {
+      const end = Math.min(document.documentElement.scrollHeight, step * maxSteps);
+      const startedAt = performance.now();
+      let position = 0;
+      let steps = 0;
+      let timeLimitReached = false;
+      for (; position < end && steps < maxSteps; position += step, steps++) {
+        if (performance.now() - startedAt >= maxDurationMs) {
+          timeLimitReached = true;
+          break;
+        }
         window.scrollTo(0, position);
         await new Promise((resolve) => window.setTimeout(resolve, 150));
       }
       window.scrollTo(0, 0);
+      return {
+        steps,
+        limitReached: document.documentElement.scrollHeight > step * maxSteps || position < end,
+        timeLimitReached
+      };
+    }, {
+      maxSteps: config.crawlerMaxScrollSteps,
+      maxDurationMs: config.crawlerMaxExplorationMs
     });
+  }
+
+  private async exploreSafeInteractions(
+    page: Page,
+    pageUrl: string,
+    explorationStartedAt: number,
+    beginObservation: () => void
+  ): Promise<{ ran: boolean; count: number; limitReached: boolean; timeLimitReached: boolean }> {
+    if (!config.crawlerInteractionDiscovery) {
+      return { ran: false, count: 0, limitReached: false, timeLimitReached: false };
+    }
+    const remainingOverallMs = config.crawlerMaxExplorationMs - (Date.now() - explorationStartedAt);
+    if (remainingOverallMs <= 0) {
+      return { ran: false, count: 0, limitReached: false, timeLimitReached: true };
+    }
+
+    beginObservation();
+    const startedAt = Date.now();
+    const budgetMs = Math.min(config.crawlerInteractionTimeoutMs, remainingOverallMs);
+    const attempted = new Set<string>();
+    let count = 0;
+    let limitReached = false;
+    while (count < config.crawlerMaxInteractionsPerPage && Date.now() - startedAt < budgetMs) {
+      const candidates = await page.locator("button,[role=button],[role=tab],summary").evaluateAll((elements) =>
+        elements.map((element, index) => {
+          const tagName = element.tagName.toLowerCase();
+          const role = element.getAttribute("role") ?? "";
+          const controls = element.getAttribute("aria-controls") ?? "";
+          const label = (element.getAttribute("aria-label") || element.textContent || element.getAttribute("title") || "")
+            .replace(/\s+/g, " ").trim().slice(0, 120);
+          return {
+            index,
+            tagName,
+            role,
+            label,
+            hasControlTarget: Boolean(controls || element.hasAttribute("aria-expanded")),
+            insideForm: Boolean(element.closest("form")),
+            disabled: element.hasAttribute("disabled") || element.getAttribute("aria-disabled") === "true",
+            key: `${tagName}|${role}|${label}|${controls}`
+          };
+        })
+      );
+      const candidate = candidates.find((item) =>
+        !attempted.has(item.key) && isSafeInteractionCandidate(item)
+      );
+      if (!candidate) break;
+      attempted.add(candidate.key);
+      const remainingMs = budgetMs - (Date.now() - startedAt);
+      if (remainingMs <= 0) break;
+      try {
+        await page.locator("button,[role=button],[role=tab],summary").nth(candidate.index)
+          .click({ timeout: Math.min(remainingMs, 1000) });
+        count++;
+        await page.waitForTimeout(Math.min(150, remainingMs));
+        if (page.url() !== pageUrl) {
+          const navigatedTo = new URL(page.url());
+          if (navigatedTo.origin !== new URL(pageUrl).origin) {
+            throw new Error("INTERACTION_CROSS_ORIGIN_NAVIGATION_BLOCKED");
+          }
+          await page.goto(pageUrl, { waitUntil: "commit", timeout: config.crawlerTimeoutMs });
+          break;
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "INTERACTION_FAILED";
+        console.warn(`Safe interaction was not completed on ${new URL(pageUrl).pathname}: ${message.slice(0, 180)}`);
+      }
+    }
+
+    if (count >= config.crawlerMaxInteractionsPerPage) {
+      const remainingCandidates = await page.locator("button,[role=button],[role=tab],summary").evaluateAll((elements) =>
+        elements.map((element) => {
+          const candidate = {
+            tagName: element.tagName.toLowerCase(),
+            role: element.getAttribute("role") ?? "",
+            label: (element.getAttribute("aria-label") || element.textContent || element.getAttribute("title") || "")
+              .replace(/\s+/g, " ").trim().slice(0, 120),
+            hasControlTarget: Boolean(element.getAttribute("aria-controls") || element.hasAttribute("aria-expanded")),
+            insideForm: Boolean(element.closest("form")),
+            disabled: element.hasAttribute("disabled") || element.getAttribute("aria-disabled") === "true",
+            key: `${element.tagName.toLowerCase()}|${element.getAttribute("role") ?? ""}|${(element.getAttribute("aria-label") || element.textContent || element.getAttribute("title") || "")
+              .replace(/\s+/g, " ").trim().slice(0, 120)}|${element.getAttribute("aria-controls") ?? ""}`
+          };
+          return candidate;
+        })
+      );
+      limitReached = remainingCandidates.some((item) =>
+        !attempted.has(item.key) && isSafeInteractionCandidate(item)
+      );
+    }
+    return {
+      ran: true,
+      count,
+      limitReached,
+      timeLimitReached: Date.now() - startedAt >= budgetMs
+    };
   }
 
   private async fetchPublicResource(input: URL, signal: AbortSignal): Promise<Response> {
@@ -507,17 +903,19 @@ export class Crawler {
     runId: string,
     pageKey: string,
     sourcePage: string,
-    assetUrls: string[]
-  ): Promise<{ count: number; assetUrls: string[] }> {
+    assetDiscoveries: ResourceDiscovery[]
+  ): Promise<{ count: number; assetUrls: string[]; limitReached: boolean }> {
     const assetDirectory = path.join(config.artifactsPath, `${runId}-assets`, pageKey);
     fs.mkdirSync(assetDirectory, { recursive: true });
     let count = 0;
     let downloadedBytes = database.getCrawlAssetReport(runId).totalDownloadedBytes;
     const seen = new Set<string>();
-    const queue = [...assetUrls];
+    const queue = [...assetDiscoveries];
     let cursor = 0;
+    let limitReached = false;
     while (cursor < queue.length && seen.size < config.crawlerMaxAssetsPerPage) {
-      const normalizedUrl = normalizeAssetUrl(queue[cursor++]);
+      const discovery = queue[cursor++]!;
+      const normalizedUrl = normalizeAssetUrl(discovery.url);
       if (!normalizedUrl) continue;
       const url = new URL(normalizedUrl);
       const initialMetadata = identifyAsset(normalizedUrl);
@@ -530,8 +928,12 @@ export class Crawler {
         filename: initialMetadata.filename,
         extension: initialMetadata.extension,
         sourcePage,
-        discoveryMethod: "browser-page-observation"
+        discoveryMethod: discovery.discoveryMethods[0] ?? "unknown"
       });
+      asset = database.updateCrawlAsset(asset.id, {
+        discoveryMethods: [...new Set([...asset.discoveryMethods, ...discovery.discoveryMethods])],
+        ...(discovery.browserMetadata ?? {})
+      }) ?? asset;
       if (seen.has(normalizedUrl)) continue;
       seen.add(normalizedUrl);
       const filePath = crawlAssetPath(config.artifactsPath, runId, pageKey, normalizedUrl);
@@ -682,11 +1084,16 @@ export class Crawler {
           const isTextResource = metadata.category === "stylesheet" || metadata.category === "script" ||
             metadata.category === "data" || (metadata.category === "image" && metadata.mimeType === "image/svg+xml") ||
             ["m3u8", "mpd"].includes(extension);
-          if (isTextResource && bytesReceived <= MAX_INLINE_TEXT_ASSET_BYTES &&
-            seen.size + queue.length < config.crawlerMaxAssetsPerPage) {
-            for (const reference of extractResourceReferences(fs.readFileSync(filePath, "utf8"), metadata.mimeType ?? "", finalUrl)) {
-              queue.push(reference);
+          if (isTextResource && bytesReceived <= MAX_INLINE_TEXT_ASSET_BYTES) {
+            const nestedMethod = metadata.category === "stylesheet"
+              ? "css-reference"
+              : metadata.category === "script" ? "javascript-reference" : "embedded-resource-reference";
+            const references = extractResourceReferences(fs.readFileSync(filePath, "utf8"), metadata.mimeType ?? "", finalUrl);
+            const availableSlots = Math.max(0, config.crawlerMaxAssetsPerPage - seen.size - queue.length);
+            for (const reference of references.slice(0, availableSlots)) {
+              queue.push({ url: reference, discoveryMethods: [nestedMethod] });
             }
+            if (references.length > availableSlots) limitReached = true;
           }
           break;
         } catch (error) {
@@ -717,6 +1124,9 @@ export class Crawler {
       }
       if (this.cancelled.has(runId)) break;
     }
-    return { count, assetUrls: [...seen] };
+    if (!this.cancelled.has(runId) && seen.size >= config.crawlerMaxAssetsPerPage && cursor < queue.length) {
+      limitReached = true;
+    }
+    return { count, assetUrls: [...seen], limitReached };
   }
 }

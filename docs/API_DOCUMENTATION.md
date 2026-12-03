@@ -34,6 +34,8 @@ Returns API and database status.
 
 Each page result includes `crawlError` (`null` on success); failed page records retain a sanitized reason such as a navigation timeout. Page navigation defaults to a 90-second timeout, configurable with `CRAWLER_TIMEOUT_MS`.
 
+Asset discovery combines original HTML, the settled DOM, computed and accessible stylesheet rules, JavaScript modules, browser network observations, and Performance API entries. Same-origin semantic controls are explored conservatively to reveal lazy content; discovery is bounded by scroll, interaction, time, and asset-count limits. Per-page `discoveryLimitsReached` reports when a configured limit prevented further discovery. Interaction exploration can be disabled with `CRAWLER_INTERACTION_DISCOVERY=false`; its defaults are five interactions, eight scroll steps, ten seconds total, and five seconds for interaction work.
+
 `POST /api/crawl-runs/:id/cancel`
 
 `GET /api/crawl-runs/:id/archive.zip`

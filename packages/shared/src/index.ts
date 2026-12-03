@@ -43,6 +43,10 @@ export interface CrawledPage {
   title: string;
   statusCode: number | null;
   crawlError: string | null;
+  inaccessibleStylesheets: string[];
+  discoveryLimitsReached: string[];
+  interactionDiscoveryRan: boolean;
+  interactionCount: number;
   depth: number;
   htmlBytes: number;
   screenshotPath: string | null;
@@ -71,6 +75,13 @@ export interface CrawlAsset {
   mimeType: string | null;
   httpStatus: number | null;
   contentEncoding: string | null;
+  requestMethod: string | null;
+  resourceType: string | null;
+  initiatorType: string | null;
+  referrerUrl: string | null;
+  browserStatus: number | null;
+  browserMimeType: string | null;
+  browserContentLength: number | null;
   sizeBytes: number | null;
   width: number | null;
   height: number | null;
